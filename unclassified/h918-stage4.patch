@@ -1,0 +1,104 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -19,6 +19,7 @@
+ #include "pmi8994.dtsi"
+ #include "pmi8996.dtsi"
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/linux-event-codes.h>
+ 
+ / {
+ 	model = "LG Electronics LG V20 (H918)";
+@@ -243,3 +244,92 @@
+ 	phy-names = "usb2-phy";
+ 	maximum-speed = "high-speed";
+ };
++
++/* Stage 4 H918 bus and peripheral experiments. No storage writes here. */
++
++/* Real devices on these buses, per H918 rev 1.0 stock FDT:
++ * BLSP1 QUP3: cameras/eeprom (no drivers instantiated until ported)
++ * BLSP1 QUP6: ANX7688, ES9218, LM3697 (vendor-specific; staged only)
++ * BLSP2 QUP1: SMB1351 secondary charger (vendor-specific; staged only)
++ * BLSP2 QUP2: PN548 NFC (vendor-specific; staged only)
++ * I2C controller driver makes /dev/i2c-X available; doesn't auto-probe chips.
++ */
++&blsp1_i2c3 { clock-frequency = <100000>; status = "okay"; };
++&blsp1_i2c6 { clock-frequency = <100000>; status = "okay"; };
++&blsp2_i2c1 { clock-frequency = <100000>; status = "okay"; };
++&blsp2_i2c2 { clock-frequency = <100000>; status = "okay"; };
++
++/* UART physically used by Broadcom Bluetooth on LG stock firmware.
++ * The HCI chip's regulator-enable, wake GPIOs, chip variant and firmware
++ * loading still need validated DT integration, so no HCI child yet.
++ */
++&blsp1_uart2 { status = "okay"; };
++
++/* Disable the previously regression-causing UFS controller during bring-up. */
++&ufshc { status = "disabled"; };
++&ufsphy { status = "disabled"; };
++
++/* Stock H918 I2C endpoints documented, but not electrically enabled by
++ * this file. Creating unsupported compatible nodes would be misleading.
++ * 0x0757a000 : 0x28 ANX7688 Type-C/PD, 0x72 ANX7688 video,
++ *               0x48 ESS ES9218, 0x36 LM3697 backlight.
++ * 0x075b5000 : 0x1d Qualcomm SMB1351 charger.
++ * 0x075b6000 : 0x28 NXP PN548 NFC.
++ * 0x07577000 : LG Qualcomm camera EEPROM/sensors.
++ */
++
++/* Stock LG mapping: PM8994 RESIN Volume Down, PM8994 GPIO2 Volume Up. */
++&pm8994_resin { linux,code = <KEY_VOLUMEDOWN>; status = "okay"; };
++/ {
++    h918_stage4_keys: gpio-keys {
++        compatible = "gpio-keys";
++        vol-up {
++            label = "volume_up";
++            gpios = <&pm8994_gpios 2 GPIO_ACTIVE_LOW>;
++            linux,code = <KEY_VOLUMEUP>;
++            debounce-interval = <15>;
++            wakeup-source;
++        };
++    };
++};
++
++/* H918 rev1.0 SDHC2: PM8994 L21 2.95V, L13 I/O 1.8-2.95V,
++ * TLMM95 active-low card-detect. Restrict speed to 25 MHz initially.
++ */
++&rpm_requests {
++    regulators {
++        vreg_l21a_sd: l21 {
++            regulator-name = "vreg_l21a_sd";
++            regulator-min-microvolt = <2950000>;
++            regulator-max-microvolt = <2950000>;
++            regulator-allow-set-load;
++        };
++        vreg_l13a_sd: l13 {
++            regulator-name = "vreg_l13a_sd";
++            regulator-min-microvolt = <1800000>;
++            regulator-max-microvolt = <2950000>;
++            regulator-allow-set-load;
++        };
++    };
++};
++&tlmm {
++    h918_sd_cd: h918-sd-card-detect-state {
++        pins = "gpio95";
++        function = "gpio";
++        bias-pull-up;
++        input-enable;
++    };
++};
++&sdhc2 {
++    vmmc-supply = <&vreg_l21a_sd>;
++    vqmmc-supply = <&vreg_l13a_sd>;
++    bus-width = <4>;
++    max-frequency = <25000000>;
++    cd-gpios = <&tlmm 95 GPIO_ACTIVE_LOW>;
++    pinctrl-names = "default", "sleep";
++    pinctrl-0 = <&sdc2_state_on &h918_sd_cd>;
++    pinctrl-1 = <&sdc2_state_off &h918_sd_cd>;
++    no-mmc;
++    no-sdio;
++    status = "okay";
++};

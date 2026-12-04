@@ -1,0 +1,150 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index 7c1b4fd..4a2a12a 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -20,6 +20,10 @@
+ #include "pmi8996.dtsi"
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/linux-event-codes.h>
++#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
++#include <dt-bindings/sound/qcom,wcd9335.h>
+ 
+ / {
+ 	model = "LG Electronics LG V20 (H918)";
+@@ -714,15 +718,127 @@
+     status = "okay";
+ };
+ 
+-/* AUDIO01A: SLIMbus controller infrastructure */
++/*
++ * AUDIO01: WCD9335 Tasha, using the native APQ8096 ASoC machine.
++ * OEM Elsa: PM8994 S4, GPIO15 MCLK, TLMM64 reset, TLMM54 IRQ.
++ * SLIMbus topology follows the existing MSM8996 mainline reference.
++ * WSA881x and ES9218 are deliberately not enabled in this stage.
++ */
++/ {
++	h918_codec_mclk: codec-mclk {
++		compatible = "gpio-gate-clock";
++		#clock-cells = <0>;
++		clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
++		enable-gpios = <&pm8994_gpios 15 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&h918_codec_mclk_default>;
++	};
++};
++
++&pm8994_gpios {
++	h918_codec_mclk_default: codec-mclk-state {
++		pins = "gpio15";
++		function = PMIC_GPIO_FUNC_FUNC1;
++		bias-disable;
++		power-source = <PM8994_GPIO_S4>;
++		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
++	};
++};
++
+ &slim_msm {
+-    status = "okay";
++	status = "okay";
+ 
+-    slim@1 {
+-        reg = <1>;
+-        #address-cells = <2>;
+-        #size-cells = <0>;
+-    };
++	slim@1 {
++		reg = <1>;
++		#address-cells = <2>;
++		#size-cells = <0>;
++
++		h918_tasha_ifd: interface@0,0 {
++			compatible = "slim217,1a0";
++			reg = <0 0>;
++		};
++
++		h918_wcd9335: codec@1,0 {
++			compatible = "slim217,1a0";
++			reg = <1 0>;
++			#sound-dai-cells = <1>;
++
++			clock-names = "mclk", "slimbus";
++			clocks = <&h918_codec_mclk>, <&rpmcc RPM_SMD_BB_CLK1>;
++			interrupt-parent = <&tlmm>;
++			interrupts = <54 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "intr1";
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			#address-cells = <0>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&cdc_reset_active &wcd_intr_default>;
++			reset-gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
++			slim-ifc-dev = <&h918_tasha_ifd>;
++
++			vdd-buck-supply = <&vreg_s4a_1p8>;
++			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
++			vdd-tx-supply = <&vreg_s4a_1p8>;
++			vdd-rx-supply = <&vreg_s4a_1p8>;
++			vdd-io-supply = <&vreg_s4a_1p8>;
++		};
++	};
++};
++
++&q6asmdai {
++	dai@0 {
++		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
++	};
++
++	dai@1 {
++		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
++	};
++};
++
++&sound {
++	compatible = "qcom,apq8096-sndcard";
++	model = "LG-H918";
++	audio-routing = "RX_BIAS", "MCLK";
++
++	mm1-dai-link {
++		link-name = "MultiMedia1";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
++		};
++	};
++
++	mm2-dai-link {
++		link-name = "MultiMedia2";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++		};
++	};
++
++	slim-dai-link {
++		link-name = "SLIM Playback";
++		cpu {
++			sound-dai = <&q6afedai SLIMBUS_6_RX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&h918_wcd9335 AIF4_PB>;
++		};
++	};
++
++	slimcap-dai-link {
++		link-name = "SLIM Capture";
++		cpu {
++			sound-dai = <&q6afedai SLIMBUS_0_TX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&h918_wcd9335 AIF1_CAP>;
++		};
++	};
+ };
+ 
+ /* GPU01A: OEM ZAP firmware */

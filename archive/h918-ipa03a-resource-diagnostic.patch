@@ -1,0 +1,201 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index 50a27d7..95e2db6 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -744,3 +744,20 @@
+         opp-peak-kBps = <4376000>;
+     };
+ };
++
++/* IPA03A: temporary diagnostic consumer, no production IPA binding yet.
++ * Qualcomm MSM8996 v3 downstream describes IPA at 0x680000 (0x4effc)
++ * and its overlapping BAM aperture at 0x684000 (0x26934). Keep a single
++ * resource for now; the diagnostic does not map it or request IRQs.
++ */
++&soc {
++	ipa_diag: ipa@680000 {
++		compatible = "lge,h918-ipa-diagnostic";
++		reg = <0x00680000 0x4effc>;
++		clocks = <&rpmcc RPM_SMD_IPA_CLK>;
++		clock-names = "core";
++		interconnects = <&a2noc MASTER_IPA &bimc SLAVE_EBI_CH0>,
++				<&a2noc MASTER_IPA &snoc SLAVE_IMEM>;
++		interconnect-names = "memory", "imem";
++	};
++};
+diff --git a/drivers/net/ipa/Kconfig b/drivers/net/ipa/Kconfig
+index a9aff1b..fe643f7 100644
+--- a/drivers/net/ipa/Kconfig
++++ b/drivers/net/ipa/Kconfig
+@@ -21,3 +21,12 @@ config QCOM_IPA
+ 	  of QCOM_Q6V5_COMMON (Y or M).
+ 
+ 	  If unsure, say N.
++
++config QCOM_IPA_H918_DIAG
++	tristate "LG H918 IPA 2.5 resource diagnostic (experimental)"
++	depends on QCOM_IPA && OF && COMMON_CLK && m
++	help
++	  Manually loaded resource and clock/interconnect diagnostic for the
++	  LG H918. Does not access IPA registers, request interrupts or DMA,
++	  or initialize modem packet transport. Not a production IPA driver.
++	  Say N unless developing IPA 2.5 support.
+diff --git a/drivers/net/ipa/Makefile b/drivers/net/ipa/Makefile
+index e148ec3..8881ea0 100644
+--- a/drivers/net/ipa/Makefile
++++ b/drivers/net/ipa/Makefile
+@@ -23,3 +23,5 @@ ipa-y			+=	$(IPA_REG_VERSIONS:%=reg/ipa_reg-v%.o)
+ ipa-y			+=	$(GSI_REG_VERSIONS:%=reg/gsi_reg-v%.o)
+ 
+ ipa-y			+=	$(IPA_DATA_VERSIONS:%=data/ipa_data-v%.o)
++
++obj-$(CONFIG_QCOM_IPA_H918_DIAG) += h918_ipa_diag.o
+diff --git a/drivers/net/ipa/h918_ipa_diag.c b/drivers/net/ipa/h918_ipa_diag.c
+new file mode 100644
+index 0000000..94ffe11
+--- /dev/null
++++ b/drivers/net/ipa/h918_ipa_diag.c
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Temporary H918 IPA03A resource diagnostic. No MMIO access. */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/interconnect.h>
++#include <linux/ioport.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define H918_IPA_RATE 200000000UL
++#define H918_IPA_AVG_BW 80000U
++#define H918_IPA_PEAK_BW 640000U
++
++static bool vote;
++module_param(vote, bool, 0400);
++MODULE_PARM_DESC(vote, "Explicitly test temporary clock and interconnect votes");
++
++static int h918_ipa_diag_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct icc_path *memory, *imem;
++	struct resource *res;
++	struct clk *core;
++	unsigned long old_rate, rate;
++	int ret, cleanup;
++
++	if (!of_machine_is_compatible("lg,h918"))
++		return -ENODEV;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || res->start != 0x680000 || resource_size(res) != 0x4effc)
++		return dev_err_probe(dev, -EINVAL, "unexpected IPA resource\n");
++
++	core = devm_clk_get(dev, "core");
++	if (IS_ERR(core))
++		return dev_err_probe(dev, PTR_ERR(core), "IPA core clock lookup\n");
++
++	memory = devm_of_icc_get(dev, "memory");
++	if (IS_ERR(memory))
++		return dev_err_probe(dev, PTR_ERR(memory), "IPA DDR path lookup\n");
++	imem = devm_of_icc_get(dev, "imem");
++	if (IS_ERR(imem))
++		return dev_err_probe(dev, PTR_ERR(imem), "IPA IMEM path lookup\n");
++	if (!memory || !imem)
++		return dev_err_probe(dev, -ENODEV, "missing IPA interconnect path\n");
++
++	old_rate = clk_get_rate(core);
++	dev_info(dev, "IPA03A: resource %pR, RPM clock reported %lu Hz, DDR and IMEM paths resolved\n",
++		 res, old_rate);
++	if (!vote) {
++		dev_info(dev, "IPA03A: PASS resource lookup only; no votes or MMIO\n");
++		return 0;
++	}
++
++	/* Do not enable a clock at an unexpected cached/default rate. */
++	if (!old_rate)
++		return dev_err_probe(dev, -EINVAL, "invalid initial clock rate\n");
++	ret = clk_rate_exclusive_get(core);
++	if (ret)
++		return dev_err_probe(dev, ret, "IPA clock exclusivity\n");
++	ret = clk_set_rate(core, H918_IPA_RATE);
++	if (ret)
++		goto put_rate;
++	rate = clk_get_rate(core);
++	if (rate != H918_IPA_RATE) {
++		dev_err(dev, "IPA03A: requested %lu Hz, provider reports %lu Hz; refusing enable\n",
++			H918_IPA_RATE, rate);
++		ret = -ERANGE;
++		goto restore_rate;
++	}
++
++	ret = icc_set_bw(memory, H918_IPA_AVG_BW, H918_IPA_PEAK_BW);
++	if (ret)
++		goto clear_memory;
++	ret = icc_set_bw(imem, H918_IPA_AVG_BW, H918_IPA_PEAK_BW);
++	if (ret)
++		goto clear_imem;
++	ret = clk_prepare_enable(core);
++	if (ret)
++		goto clear_imem;
++	dev_info(dev, "IPA03A: clock enable and bandwidth votes accepted; reported %lu Hz\n",
++		 clk_get_rate(core));
++	msleep(250);
++	clk_disable_unprepare(core);
++
++clear_imem:
++	cleanup = icc_set_bw(imem, 0, 0);
++	if (cleanup) {
++		dev_err(dev, "IPA03A: IMEM vote release failed: %d\n", cleanup);
++		if (!ret)
++			ret = cleanup;
++	}
++clear_memory:
++	cleanup = icc_set_bw(memory, 0, 0);
++	if (cleanup) {
++		dev_err(dev, "IPA03A: DDR vote release failed: %d\n", cleanup);
++		if (!ret)
++			ret = cleanup;
++	}
++restore_rate:
++	cleanup = clk_set_rate(core, old_rate);
++	if (cleanup) {
++		dev_err(dev, "IPA03A: clock rate restoration failed: %d\n", cleanup);
++		if (!ret)
++			ret = cleanup;
++	}
++put_rate:
++	clk_rate_exclusive_put(core);
++	if (ret)
++		return dev_err_probe(dev, ret, "IPA03A vote test failed\n");
++	dev_info(dev, "IPA03A: PASS temporary votes accepted and released; no MMIO\n");
++	return 0;
++}
++
++static const struct of_device_id h918_ipa_diag_match[] = {
++	{ .compatible = "lge,h918-ipa-diagnostic" },
++	{ }
++};
++/* Intentionally omit MODULE_DEVICE_TABLE: no automatic loading. */
++static struct platform_driver h918_ipa_diag_driver = {
++	.driver = {
++		.name = "h918-ipa-diag",
++		.of_match_table = h918_ipa_diag_match,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init h918_ipa_diag_init(void)
++{
++	return platform_driver_probe(&h918_ipa_diag_driver, h918_ipa_diag_probe);
++}
++module_init(h918_ipa_diag_init);
++
++static void __exit h918_ipa_diag_exit(void)
++{
++	platform_driver_unregister(&h918_ipa_diag_driver);
++}
++module_exit(h918_ipa_diag_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("LG H918 IPA 2.5 clock and interconnect diagnostic");

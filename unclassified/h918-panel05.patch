@@ -1,0 +1,113 @@
+--- a/drivers/gpu/drm/panel/panel-lg-sw49407.c
++++ b/drivers/gpu/drm/panel/panel-lg-sw49407.c
+@@ -29,6 +29,7 @@
+     bool enabled;
+     bool preserve;
+     bool panel03_tested;
++    bool wake_pending;
+     bool lab_on, ibb_on;
+     /* Preserve bias rails until a verified PMI8994 provider exists. */
+ };
+@@ -165,6 +166,58 @@
+ module_param(panel03_probe, bool, 0644);
+ MODULE_PARM_DESC(panel03_probe, "One read-only DCS power mode test during retained-power prepare");
+ 
++/* Opt in after boot; retained-power fallback remains the default. */
++static bool panel05_sleep;
++module_param(panel05_sleep, bool, 0644);
++MODULE_PARM_DESC(panel05_sleep, "Enable experimental retained-bias DCS sleep/wake");
++
++static int sw49407_verify_mode(struct sw49407 *p, bool awake)
++{
++    u8 mode = 0;
++    int ret = mipi_dsi_dcs_get_power_mode(p->dsi, &mode);
++
++    dev_info(&p->dsi->dev, "PANEL05: verify awake=%d ret=%d mode=%#x\n",
++             awake, ret, mode);
++    if (ret < 0)
++        return ret;
++    /* DCS sleep-out and display-on bits; avoid assuming other bits. */
++    if ((mode & 0x14) != (awake ? 0x14 : 0))
++        return -EIO;
++    return 0;
++}
++
++static int sw49407_wake(struct sw49407 *p)
++{
++    int ret, sleep_ret;
++
++    /* OEM order: display on, sleep out, then 90 ms. */
++    ret = mipi_dsi_dcs_set_display_on(p->dsi);
++    sleep_ret = mipi_dsi_dcs_exit_sleep_mode(p->dsi);
++    msleep(90);
++    dev_info(&p->dsi->dev, "PANEL05: wake on=%d out=%d\n", ret, sleep_ret);
++    ret = sw49407_verify_mode(p, true);
++    if (!ret)
++        p->wake_pending = false;
++    return ret;
++}
++
++static void sw49407_sleep(struct sw49407 *p)
++{
++    int ret, sleep_ret = -ECANCELED;
++
++    /* A failed transfer can still have reached the panel. Recover on
++     * next prepare even if sleep could not be verified. */
++    p->wake_pending = true;
++    ret = mipi_dsi_dcs_set_display_off(p->dsi);
++    if (ret >= 0)
++        sleep_ret = mipi_dsi_dcs_enter_sleep_mode(p->dsi);
++    msleep(90);
++    dev_info(&p->dsi->dev, "PANEL05: sleep off=%d in=%d\n", ret, sleep_ret);
++    ret = sw49407_verify_mode(p, false);
++    if (ret)
++        dev_warn(&p->dsi->dev, "PANEL05: sleep unverified; wake recovery pending: %d\n", ret);
++}
++
+ static int sw49407_prepare(struct drm_panel *panel)
+ {
+     struct sw49407 *p = to_sw49407(panel);
+@@ -174,6 +227,11 @@
+     if (p->prepared)
+         return 0;
+     if (p->preserve) {
++        if (p->wake_pending) {
++            ret = sw49407_wake(p);
++            if (ret)
++                return ret;
++        }
+         if (panel03_probe && !p->panel03_tested) {
+             u8 mode = 0;
+ 
+@@ -303,8 +361,11 @@
+     if (ret)
+         return ret;
+     if (p->preserve) {
++        if (panel05_sleep)
++            sw49407_sleep(p);
++        else
++            dev_info(&p->dsi->dev, "PANEL02: unprepare; no DCS sleep, bias retained\n");
+         p->prepared = false;
+-        dev_info(&p->dsi->dev, "PANEL02: unprepare; no DCS sleep, bias retained\n");
+         return 0;
+     }
+     ret = mipi_dsi_dcs_set_display_off(p->dsi);
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1768,6 +1768,16 @@
+ 
+ static void dsi_error(struct msm_dsi_host *msm_host)
+ {
++	if (of_machine_is_compatible("lg,h918"))
++		dev_warn_ratelimited(&msm_host->pdev->dev,
++			"PANEL05: pre-clear error ack=%#x timeout=%#x phy=%#x fifo=%#x status=%#x clk=%#x\n",
++			dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS),
++			dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS),
++			dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR),
++			dsi_read(msm_host, REG_DSI_FIFO_STATUS),
++			dsi_read(msm_host, REG_DSI_STATUS0),
++			dsi_read(msm_host, REG_DSI_CLK_STATUS));
++
+ 	/* disable dsi error interrupt */
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
+ 

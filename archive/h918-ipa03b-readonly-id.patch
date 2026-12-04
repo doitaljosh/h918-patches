@@ -1,0 +1,125 @@
+diff --git a/drivers/net/ipa/h918_ipa_diag.c b/drivers/net/ipa/h918_ipa_diag.c
+index 94ffe11..5c03085 100644
+--- a/drivers/net/ipa/h918_ipa_diag.c
++++ b/drivers/net/ipa/h918_ipa_diag.c
+@@ -1,9 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Temporary H918 IPA03A resource diagnostic. No MMIO access. */
++/* Temporary H918 IPA03A/IPA03B resource and read-only diagnostic. */
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/interconnect.h>
++#include <linux/io.h>
+ #include <linux/ioport.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -13,15 +14,59 @@
+ #define H918_IPA_AVG_BW 80000U
+ #define H918_IPA_PEAK_BW 640000U
+ 
++/* LG downstream ipa_v2/ipa_reg.h and ipa_ram_mmap.h. */
++#define IPA25_CORE_OFFSET 0x40000
++#define IPA25_COMP_HW_VERSION 0x30
++#define IPA25_VERSION 0x34
++#define IPA25_COMP_CFG 0x38
++#define IPA25_SHARED_MEM_SIZE 0x50
++#define IPA25_REQUIRED_SRAM 0x1fc0
++
+ static bool vote;
+ module_param(vote, bool, 0400);
+ MODULE_PARM_DESC(vote, "Explicitly test temporary clock and interconnect votes");
+ 
++static bool identify;
++module_param(identify, bool, 0400);
++MODULE_PARM_DESC(identify, "Read IPA identification registers (requires vote=1)");
++
++static int h918_ipa_identify(struct device *dev, void __iomem *base)
++{
++	u32 hw, version, cfg, shared, total, restricted;
++
++	dev_info(dev, "IPA03B: reading IPA core identification at 0x6c0000\n");
++	hw = readl(base + IPA25_COMP_HW_VERSION);
++	version = readl(base + IPA25_VERSION);
++	cfg = readl(base + IPA25_COMP_CFG);
++	shared = readl(base + IPA25_SHARED_MEM_SIZE);
++	dev_info(dev, "IPA03B: COMP_HW_VERSION=0x%08x IPA_VERSION=0x%08x COMP_CFG=0x%08x SHARED_MEM_SIZE=0x%08x\n",
++		 hw, version, cfg, shared);
++	/* The OEM tests IPA_VERSION for nonzero after initialization.
++	 * We intentionally do not reset or enable the component here.
++	 */
++	if (!version || version == U32_MAX || hw == U32_MAX ||
++	    cfg == U32_MAX || shared == U32_MAX)
++		return dev_err_probe(dev, -EIO, "IPA03B invalid identification readback\n");
++
++	restricted = shared >> 16;
++	total = shared & 0xffff;
++	if (restricted > total || total - restricted < IPA25_REQUIRED_SRAM) {
++		dev_err(dev, "IPA03B: SRAM total=%u restricted=%u required=%u; insufficient or invalid\n",
++			total, restricted, IPA25_REQUIRED_SRAM);
++		return -ERANGE;
++	}
++	dev_info(dev, "IPA03B: SRAM total=%u restricted=%u usable=%u required=%u\n",
++		 total, restricted, total - restricted, IPA25_REQUIRED_SRAM);
++	dev_info(dev, "IPA03B: PASS readable identification and sufficient SRAM; no register writes\n");
++	return 0;
++}
++
+ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct icc_path *memory, *imem;
+ 	struct resource *res;
++	void __iomem *id_base = NULL;
+ 	struct clk *core;
+ 	unsigned long old_rate, rate;
+ 	int ret, cleanup;
+@@ -33,6 +78,23 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	if (!res || res->start != 0x680000 || resource_size(res) != 0x4effc)
+ 		return dev_err_probe(dev, -EINVAL, "unexpected IPA resource\n");
+ 
++	if (identify && !vote)
++		return dev_err_probe(dev, -EINVAL, "identify requires vote=1\n");
++	if (identify) {
++		struct resource id_res = {
++			.start = res->start + IPA25_CORE_OFFSET,
++			.end = res->start + IPA25_CORE_OFFSET + IPA25_SHARED_MEM_SIZE + 3,
++			.flags = IORESOURCE_MEM,
++			.name = "h918-ipa-identification",
++		};
++
++		if (id_res.end > res->end)
++			return -EINVAL;
++		id_base = devm_ioremap_resource(dev, &id_res);
++		if (IS_ERR(id_base))
++			return dev_err_probe(dev, PTR_ERR(id_base), "IPA03B register mapping\n");
++	}
++
+ 	core = devm_clk_get(dev, "core");
+ 	if (IS_ERR(core))
+ 		return dev_err_probe(dev, PTR_ERR(core), "IPA core clock lookup\n");
+@@ -83,6 +145,8 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	dev_info(dev, "IPA03A: clock enable and bandwidth votes accepted; reported %lu Hz\n",
+ 		 clk_get_rate(core));
+ 	msleep(250);
++	if (identify)
++		ret = h918_ipa_identify(dev, id_base);
+ 	clk_disable_unprepare(core);
+ 
+ clear_imem:
+@@ -110,7 +174,8 @@ put_rate:
+ 	clk_rate_exclusive_put(core);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "IPA03A vote test failed\n");
+-	dev_info(dev, "IPA03A: PASS temporary votes accepted and released; no MMIO\n");
++	dev_info(dev, "IPA03A: PASS temporary votes accepted and released; %s\n",
++		 identify ? "read-only MMIO" : "no MMIO");
+ 	return 0;
+ }
+ 
+@@ -140,4 +205,4 @@ static void __exit h918_ipa_diag_exit(void)
+ module_exit(h918_ipa_diag_exit);
+ 
+ MODULE_LICENSE("GPL");
+-MODULE_DESCRIPTION("LG H918 IPA 2.5 clock and interconnect diagnostic");
++MODULE_DESCRIPTION("LG H918 IPA 2.5 resource and identification diagnostic");

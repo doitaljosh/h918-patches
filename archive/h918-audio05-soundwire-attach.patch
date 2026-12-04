@@ -1,0 +1,100 @@
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 6426174..7b589a0 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -673,7 +673,11 @@ static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
+ 	u32 val;
+ 	int i;
+ 
+-	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
++	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val))
++		return;
++	if (ctrl->tasha && ctrl->slave_status != val)
++		dev_info(ctrl->dev, "Tasha slave status %#010x -> %#010x\n",
++			 ctrl->slave_status, val);
+ 	ctrl->slave_status = val;
+ 
+ 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
+@@ -819,6 +823,28 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 			if (!value)
+ 				continue;
+ 
++			/* Tasha uses pulse IRQs. Acknowledge each bit before
++			 * processing, as the OEM driver does, so a new event
++			 * raised by an enumeration transaction is not lost.
++			 */
++			if (ctrl->tasha) {
++				ctrl->reg_write(ctrl, SWRM_V1_3_INTERRUPT_CLEAR, value);
++				switch (value) {
++				case BIT(12):
++					dev_err_ratelimited(ctrl->dev, "Tasha auto enumeration failed\n");
++					continue;
++				case BIT(13):
++					dev_err_ratelimited(ctrl->dev, "Tasha enumeration table full\n");
++					continue;
++				case BIT(14): /* bus reset finished */
++				case BIT(15): /* clock stop finished */
++					continue;
++				case BIT(16):
++					dev_warn_ratelimited(ctrl->dev, "Tasha port test error\n");
++					continue;
++				}
++			}
++
+ 			switch (value) {
+ 			case SWRM_INTERRUPT_STATUS_SLAVE_PEND_IRQ:
+ 				devnum = qcom_swrm_get_alert_slave_dev_num(ctrl);
+@@ -851,6 +877,15 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 				}
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET:
++				if (ctrl->tasha) {
++					u32 fifo = 0, status = 0;
++
++					ctrl->reg_read(ctrl, SWRM_V1_3_CMD_FIFO_STATUS, &fifo);
++					ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &status);
++					dev_warn_ratelimited(ctrl->dev,
++						"Tasha clash: irq=%#010x slave=%#010x fifo=%#010x\n",
++						intr_sts, status, fifo);
++				}
+ 				dev_err_ratelimited(ctrl->dev,
+ 						"%s: SWR bus clsh detected\n",
+ 						__func__);
+@@ -940,10 +975,12 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 				break;
+ 			}
+ 		}
+-		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+-				intr_sts);
+-		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+-			       &intr_sts);
++		if (!ctrl->tasha)
++			ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
++					intr_sts);
++		if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
++				   &intr_sts))
++			break;
+ 		intr_sts_masked = intr_sts & ctrl->intr_mask;
+ 	} while (intr_sts_masked && ++loops < 64);
+ 
+diff --git a/sound/soc/codecs/wsa881x.c b/sound/soc/codecs/wsa881x.c
+index d33e1b4..254bb31 100644
+--- a/sound/soc/codecs/wsa881x.c
++++ b/sound/soc/codecs/wsa881x.c
+@@ -1172,6 +1172,16 @@ static int wsa881x_probe(struct sdw_slave *pdev,
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
+ 
++	/* AUDIO05: keep the enumerated Tasha peripheral out of shutdown
++	 * until the legacy bus and its resume sequence have been qualified.
++	 * This does not enable the speaker PA or a data port.
++	 */
++	if (of_device_is_compatible(pdev->bus->dev->of_node,
++				    "qcom,wcd9335-soundwire")) {
++		pm_runtime_forbid(dev);
++		dev_info(dev, "Tasha WSA: runtime autosuspend disabled for bus qualification\n");
++	}
++
+ 	return devm_snd_soc_register_component(dev,
+ 					       &wsa881x_component_drv,
+ 					       wsa881x_dais,

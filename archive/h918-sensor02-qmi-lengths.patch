@@ -1,0 +1,283 @@
+diff --git a/drivers/iio/common/qcom_smgr/qcom_smgr.c b/drivers/iio/common/qcom_smgr/qcom_smgr.c
+index 01a5726..e059e0e 100644
+--- a/drivers/iio/common/qcom_smgr/qcom_smgr.c
++++ b/drivers/iio/common/qcom_smgr/qcom_smgr.c
+@@ -732,7 +732,7 @@ static int qcom_smgr_probe(struct platform_device *pdev)
+ 	dev_set_drvdata(&pdev->dev, smgr);
+ 
+ 	ret = qmi_handle_init(&smgr->sns_smgr_hdl,
+-			      SNS_SMGR_SINGLE_SENSOR_INFO_RESP_MAX_LEN, NULL,
++			      SNS_SMGR_RX_MAX_LEN, NULL,
+ 			      qcom_smgr_msg_handlers);
+ 	if (ret < 0)
+ 		return dev_err_probe(smgr->dev, ret,
+@@ -850,6 +850,7 @@ static int __init qcom_smgr_init(void)
+ 	ret = qmi_add_lookup(&smgr_lookup, SNS_SMGR_QMI_SVC_ID, 1, 50);
+ 	if (ret)
+ 		goto err_qmi;
++	pr_info("qcom-smgr: looking up service 256:1:50\n");
+ 	return 0;
+ err_qmi:
+ 	qmi_handle_release(&smgr_lookup);
+diff --git a/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.c b/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.c
+index 1b58e26..e835224 100644
+--- a/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.c
++++ b/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.c
+@@ -24,7 +24,7 @@ static const struct qmi_elem_info sns_smgr_all_sensor_info_ei[] = {
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+ 		.elem_size =
+-			sizeof_field(struct sns_smgr_all_sensor_info, type_len),
++			sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.offset = offsetof(struct sns_smgr_all_sensor_info, type_len),
+ 	},
+@@ -54,8 +54,7 @@ const struct qmi_elem_info sns_smgr_all_sensor_info_resp_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(struct sns_smgr_all_sensor_info_resp,
+-					  item_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x03,
+ 		.offset = offsetof(struct sns_smgr_all_sensor_info_resp,
+@@ -117,8 +116,7 @@ static const struct qmi_elem_info sns_smgr_single_sensor_info_data_type_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_data_type, name_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_data_type,
+ 				   name_len),
+@@ -134,9 +132,7 @@ static const struct qmi_elem_info sns_smgr_single_sensor_info_data_type_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_data_type,
+-			vendor_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_data_type,
+ 				   vendor_len),
+@@ -215,8 +211,7 @@ static const struct qmi_elem_info sns_smgr_single_sensor_info_native_sample_rate
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_native_sample_rates, rate_count),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_native_sample_rates,
+ 				   rate_count),
+@@ -248,8 +243,7 @@ const struct qmi_elem_info sns_smgr_single_sensor_info_resp_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_resp, data_type_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x03,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_resp,
+@@ -269,8 +263,7 @@ const struct qmi_elem_info sns_smgr_single_sensor_info_resp_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_resp, data1_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x10,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_resp,
+@@ -298,8 +291,7 @@ const struct qmi_elem_info sns_smgr_single_sensor_info_resp_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_resp, data3_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x12,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_resp,
+@@ -317,9 +309,7 @@ const struct qmi_elem_info sns_smgr_single_sensor_info_resp_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_resp,
+-			native_sample_rates_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x13,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_resp,
+@@ -339,8 +329,7 @@ const struct qmi_elem_info sns_smgr_single_sensor_info_resp_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(
+-			struct sns_smgr_single_sensor_info_resp, data5_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x14,
+ 		.offset = offsetof(struct sns_smgr_single_sensor_info_resp,
+@@ -470,7 +459,7 @@ const struct qmi_elem_info sns_smgr_buffering_req_ei[] = {
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+ 		.elem_size =
+-			sizeof_field(struct sns_smgr_buffering_req, item_len),
++			sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x04,
+ 		.offset = offsetof(struct sns_smgr_buffering_req, item_len),
+@@ -654,8 +643,7 @@ const struct qmi_elem_info sns_smgr_buffering_report_ind_ei[] = {
+ 	{
+ 		.data_type = QMI_DATA_LEN,
+ 		.elem_len = 1,
+-		.elem_size = sizeof_field(struct sns_smgr_buffering_report_ind,
+-					  samples_len),
++		.elem_size = sizeof(u8),
+ 		.array_type = NO_ARRAY,
+ 		.tlv_type = 0x03,
+ 		.offset = offsetof(struct sns_smgr_buffering_report_ind,
+diff --git a/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.h b/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.h
+index 5d0d622..9c82fc4 100644
+--- a/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.h
++++ b/drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.h
+@@ -37,20 +37,24 @@
+ #define SNS_SMGR_NATIVE_SAMPLE_RATES_MAX_LEN	0x20
+ #define SNS_SMGR_SAMPLES_MAX_LEN		0x100
+ 
++/* Room for the largest declared sample array and its report TLVs. */
++#define SNS_SMGR_RX_MAX_LEN			8192
++
+ enum sns_smgr_buffering_action {
+ 	SNS_SMGR_BUFFERING_ACTION_ADD	 = 1,
+ 	SNS_SMGR_BUFFERING_ACTION_DELETE = 2,
+ };
+ 
++/* QMI_DATA_LEN requires u32 storage, independently of its wire width. */
+ struct sns_smgr_all_sensor_info {
+ 	u8 id;
+-	u8 type_len;
+-	char type[SNS_SMGR_SENSOR_TYPE_MAX_LEN];
++	u32 type_len;
++	char type[SNS_SMGR_SENSOR_TYPE_MAX_LEN + 1];
+ };
+ 
+ struct sns_smgr_all_sensor_info_resp {
+ 	u16 result;
+-	u8 item_len;
++	u32 item_len;
+ 	struct sns_smgr_all_sensor_info items[SNS_SMGR_ALL_SENSOR_INFO_MAX_LEN];
+ };
+ 
+@@ -61,10 +65,10 @@ struct sns_smgr_single_sensor_info_req {
+ struct sns_smgr_single_sensor_info_data_type {
+ 	u8 sensor_id;
+ 	u8 data_type;
+-	u8 name_len;
+-	char name[0xff];
+-	u8 vendor_len;
+-	char vendor[0xff];
++	u32 name_len;
++	char name[0xff + 1];
++	u32 vendor_len;
++	char vendor[0xff + 1];
+ 	/*
+ 	 * Might be separate u8 or u16 fields, but taken as a u32 it is seen
+ 	 * to hold the value 1 for all sensors in dumps.
+@@ -78,23 +82,23 @@ struct sns_smgr_single_sensor_info_data_type {
+ };
+ 
+ struct sns_smgr_single_sensor_info_native_sample_rates {
+-	u8 rate_count;
++	u32 rate_count;
+ 	u16 rates[SNS_SMGR_NATIVE_SAMPLE_RATES_MAX_LEN];
+ };
+ 
+ struct sns_smgr_single_sensor_info_resp {
+ 	u16 result;
+-	u8 data_type_len;
++	u32 data_type_len;
+ 	struct sns_smgr_single_sensor_info_data_type data_types[SNS_SMGR_DATA_TYPE_COUNT];
+-	u8 data1_len;
++	u32 data1_len;
+ 	u32 data1[SNS_SMGR_DATA_TYPE_COUNT];
+ 	u32 data2;
+-	u8 data3_len;
++	u32 data3_len;
+ 	u64 data3[SNS_SMGR_DATA_TYPE_COUNT];
+-	u8 native_sample_rates_len;
++	u32 native_sample_rates_len;
+ 	struct sns_smgr_single_sensor_info_native_sample_rates
+ 		native_sample_rates[SNS_SMGR_DATA_TYPE_COUNT];
+-	u8 data5_len;
++	u32 data5_len;
+ 	u32 data5[SNS_SMGR_DATA_TYPE_COUNT];
+ };
+ 
+@@ -115,7 +119,7 @@ struct sns_smgr_buffering_req {
+ 	u8 report_id;
+ 	u8 action;
+ 	u32 report_rate;
+-	u8 item_len;
++	u32 item_len;
+ 	struct sns_smgr_buffering_req_item items[SNS_SMGR_DATA_TYPE_COUNT];
+ 	u8 notify_suspend_valid;
+ 	struct sns_smgr_buffering_req_notify_suspend notify_suspend;
+@@ -144,7 +148,7 @@ struct sns_smgr_buffering_report_sample {
+ struct sns_smgr_buffering_report_ind {
+ 	u8 report_id;
+ 	struct sns_smgr_buffering_report_metadata metadata;
+-	u8 samples_len;
++	u32 samples_len;
+ 	struct sns_smgr_buffering_report_sample samples[SNS_SMGR_SAMPLES_MAX_LEN];
+ 	u8 val2;
+ };
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 5f4fc0c..0219481 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -2100,10 +2100,11 @@ static struct platform_driver qcom_pas_driver = {
+ };
+ 
+ module_platform_driver(qcom_pas_driver);
+-#if IS_MODULE(CONFIG_QCOM_SNS_REG)
++#if IS_MODULE(CONFIG_QCOM_SNS_REG) && IS_MODULE(CONFIG_IIO_QCOM_SMGR)
++MODULE_SOFTDEP("pre: qcom_sns_reg qcom_smgr");
++#elif IS_MODULE(CONFIG_QCOM_SNS_REG)
+ MODULE_SOFTDEP("pre: qcom_sns_reg");
+-#endif
+-#if IS_MODULE(CONFIG_IIO_QCOM_SMGR)
++#elif IS_MODULE(CONFIG_IIO_QCOM_SMGR)
+ MODULE_SOFTDEP("pre: qcom_smgr");
+ #endif
+ MODULE_DESCRIPTION("Qualcomm Peripheral Authentication Service remoteproc driver");
+diff --git a/drivers/soc/qcom/qcom_sns_reg.c b/drivers/soc/qcom/qcom_sns_reg.c
+index 97344d3..78349b2 100644
+--- a/drivers/soc/qcom/qcom_sns_reg.c
++++ b/drivers/soc/qcom/qcom_sns_reg.c
+@@ -35,7 +35,8 @@ struct sns_reg_group_req {
+ struct sns_reg_group_resp {
+ 	unsigned short result;
+ 	unsigned short id;
+-	unsigned short data_len;
++	/* QMI_DATA_LEN reads a u32; wire length remains two bytes. */
++	u32 data_len;
+ 	unsigned char data[SNS_REG_GROUP_DATA_MAX_LEN];
+ };
+ 
+@@ -292,7 +293,8 @@ static void qcom_sns_reg_get_group_req_handler(
+ 		/* bounds check */
+ 		if (!__qcom_sns_reg_data->fw
+ 			|| group->offset >= __qcom_sns_reg_data->fw->size
+-			|| (group->offset + group->size) >= __qcom_sns_reg_data->fw->size)
++			|| group->size > sizeof(rsp->data)
++			|| (group->offset + group->size) > __qcom_sns_reg_data->fw->size)
+ 		{
+ 			pr_err("sns-reg: no firmware or it is buggy\n");
+ 		} else {

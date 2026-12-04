@@ -1,0 +1,738 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index e1dbe4b..3be6b6e 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -781,6 +781,38 @@
+ 			vdd-tx-supply = <&vreg_s4a_1p8>;
+ 			vdd-rx-supply = <&vreg_s4a_1p8>;
+ 			vdd-io-supply = <&vreg_s4a_1p8>;
++
++			/* The codec supplies the clock and nested IRQ to its SWR master. */
++			#clock-cells = <0>;
++
++			h918_swr: soundwire {
++				compatible = "qcom,wcd9335-soundwire";
++				#address-cells = <2>;
++				#size-cells = <0>;
++				#sound-dai-cells = <1>;
++				interrupt-parent = <&h918_wcd9335>;
++				interrupts = <20>;
++				clocks = <&h918_wcd9335>;
++				clock-names = "iface";
++
++				/* First four OEM ports; playback not enabled by AUDIO04. */
++				qcom,dout-ports = <4>;
++				qcom,din-ports = <0>;
++				qcom,ports-sinterval-low = /bits/ 8 <7 31 63 15>;
++				qcom,ports-offset1 = /bits/ 8 <1 2 12 7>;
++				qcom,ports-offset2 = /bits/ 8 <0 0 31 0>;
++
++				/* OEM enumerator low word 0x21170213; unique ID 3.
++				 * Complete 2110 part ID is provisional until enumeration.
++				 */
++				h918_wsa: speaker@0,3 {
++					compatible = "sdw10217211000";
++					reg = <0 3>;
++					#sound-dai-cells = <0>;
++					#thermal-sensor-cells = <0>;
++					powerdown-gpios = <&pmi8994_gpios 3 GPIO_ACTIVE_LOW>;
++				};
++			};
+ 		};
+ 	};
+ };
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index c31d921..6426174 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -191,6 +191,8 @@ struct qcom_swrm_ctrl {
+ 	struct sdw_bus bus;
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	bool tasha;
++	struct mutex bridge_lock;
+ 	u32 max_reg;
+ 	const unsigned int *reg_layout;
+ 	void __iomem *mmio;
+@@ -259,6 +261,15 @@ static const unsigned int swrm_v1_3_reg_layout[] = {
+ 	[SWRM_OFFSET_DP_SAMPLECTRL2_BANK]	= 0x113c,
+ };
+ 
++/* The WCD9335 uses the original, pre-v1.3 codec-integrated master. */
++static const struct qcom_swrm_data swrm_tasha_data = {
++	.default_rows = 48,
++	.default_cols = 2,
++	.max_reg = SWR_V1_3_MSTR_MAX_REG_ADDR,
++	.reg_layout = swrm_v1_3_reg_layout,
++	.ee = SWRM_EE_CPU0,
++};
++
+ static const struct qcom_swrm_data swrm_v1_3_data = {
+ 	.default_rows = 48,
+ 	.default_cols = 16,
+@@ -358,6 +369,9 @@ static void qcom_swrm_set_ee_register_layout(struct qcom_swrm_ctrl *ctrl,
+ 	memcpy(ctrl->reg_layout_local, data->reg_layout,
+ 	       sizeof(ctrl->reg_layout_local));
+ 	ctrl->reg_layout = ctrl->reg_layout_local;
++	/* Tasha has a mask register, not the later separate CPU enable. */
++	if (ctrl->tasha)
++		ctrl->reg_layout_local[SWRM_REG_INTERRUPT_CPU_EN] = SWRM_V1_3_INTERRUPT_MASK_ADDR;
+ 
+ 	if (ctrl->version < SWRM_VERSION_2_0_0)
+ 		return;
+@@ -383,42 +397,44 @@ static void qcom_swrm_set_ee_register_layout(struct qcom_swrm_ctrl *ctrl,
+ }
+ 
+ static int qcom_swrm_ahb_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
+-				  u32 *val)
++                                  u32 *val)
+ {
+ 	struct regmap *wcd_regmap = ctrl->regmap;
++	unsigned int addr_reg = ctrl->tasha ? 0xc31 : SWRM_AHB_BRIDGE_RD_ADDR_0;
++	unsigned int data_reg = ctrl->tasha ? 0xc35 : SWRM_AHB_BRIDGE_RD_DATA_0;
++	__le32 addr = cpu_to_le32(reg), data;
+ 	int ret;
+ 
+-	/* pg register + offset */
+-	ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_RD_ADDR_0,
+-			  (u8 *)&reg, 4);
+-	if (ret < 0)
+-		return SDW_CMD_FAIL;
+-
+-	ret = regmap_bulk_read(wcd_regmap, SWRM_AHB_BRIDGE_RD_DATA_0,
+-			       val, 4);
+-	if (ret < 0)
++	guard(mutex)(&ctrl->bridge_lock);
++	ret = regmap_bulk_write(wcd_regmap, addr_reg, &addr, sizeof(addr));
++	if (!ret)
++		ret = regmap_bulk_read(wcd_regmap, data_reg, &data, sizeof(data));
++	if (ret) {
++		*val = 0;
++		dev_err_ratelimited(ctrl->dev, "AHB read %#x failed: %d\n", reg, ret);
+ 		return SDW_CMD_FAIL;
+-
++	}
++	*val = le32_to_cpu(data);
+ 	return SDW_CMD_OK;
+ }
+ 
+ static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
+-				   int reg, int val)
++                                   int reg, int val)
+ {
+ 	struct regmap *wcd_regmap = ctrl->regmap;
++	unsigned int addr_reg = ctrl->tasha ? 0xc2d : SWRM_AHB_BRIDGE_WR_ADDR_0;
++	unsigned int data_reg = ctrl->tasha ? 0xc29 : SWRM_AHB_BRIDGE_WR_DATA_0;
++	__le32 addr = cpu_to_le32(reg), data = cpu_to_le32(val);
+ 	int ret;
+-	/* pg register + offset */
+-	ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_WR_DATA_0,
+-			  (u8 *)&val, 4);
+-	if (ret)
+-		return SDW_CMD_FAIL;
+ 
+-	/* write address register */
+-	ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_WR_ADDR_0,
+-			  (u8 *)&reg, 4);
+-	if (ret)
++	guard(mutex)(&ctrl->bridge_lock);
++	ret = regmap_bulk_write(wcd_regmap, data_reg, &data, sizeof(data));
++	if (!ret)
++		ret = regmap_bulk_write(wcd_regmap, addr_reg, &addr, sizeof(addr));
++	if (ret) {
++		dev_err_ratelimited(ctrl->dev, "AHB write %#x failed: %d\n", reg, ret);
+ 		return SDW_CMD_FAIL;
+-
++	}
+ 	return SDW_CMD_OK;
+ }
+ 
+@@ -701,7 +717,7 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
+ 	bool found;
+ 	u64 addr;
+ 	int i;
+-	char *buf1 = (char *)&val1, *buf2 = (char *)&val2;
++	u8 *buf1 = (u8 *)&val1, *buf2 = (u8 *)&val2;
+ 
+ 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
+ 		/* do not continue if the status is Not Present  */
+@@ -721,6 +737,9 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
+ 			((u64)buf1[2] << 24) | ((u64)buf1[1] << 32) |
+ 			((u64)buf1[0] << 40);
+ 
++		if (ctrl->tasha)
++			dev_info(ctrl->dev, "Tasha SDW slot %d raw=%08x:%08x id=%012llx\n",
++				 i, val2, val1, (unsigned long long)addr);
+ 		sdw_extract_slave_id(bus, addr, &id);
+ 		found = false;
+ 		ctrl->clock_stop_not_supported = false;
+@@ -736,6 +755,11 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
+ 			}
+ 		}
+ 
++		if (!found && ctrl->tasha) {
++			dev_warn(ctrl->dev, "Tasha: unexpected slave identity %012llx; not binding an unconfigured amplifier\n",
++				 (unsigned long long)addr);
++			continue;
++		}
+ 		if (!found) {
+ 			qcom_swrm_set_slave_dev_num(bus, NULL, i);
+ 			sdw_slave_add(bus, &id, NULL);
+@@ -776,12 +800,17 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 	struct qcom_swrm_ctrl *ctrl = dev_id;
+ 	u32 value, intr_sts, intr_sts_masked, slave_status;
+ 	u32 i;
++	unsigned int loops = 0;
+ 	int devnum;
+ 	int ret = IRQ_HANDLED;
+-	clk_prepare_enable(ctrl->hclk);
++	if (clk_prepare_enable(ctrl->hclk))
++		return IRQ_NONE;
+ 
+-	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+-		       &intr_sts);
++	if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
++			   &intr_sts)) {
++		clk_disable_unprepare(ctrl->hclk);
++		return IRQ_NONE;
++	}
+ 	intr_sts_masked = intr_sts & ctrl->intr_mask;
+ 
+ 	do {
+@@ -801,11 +830,18 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 				}
+ 
+ 				break;
++			case SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED:
++				if (!ctrl->tasha) {
++					dev_err_ratelimited(ctrl->dev, "Auto enumeration failed\n");
++					break;
++				}
++				fallthrough;
+ 			case SWRM_INTERRUPT_STATUS_NEW_SLAVE_ATTACHED:
+ 			case SWRM_INTERRUPT_STATUS_CHANGE_ENUM_SLAVE_STATUS:
+ 				dev_dbg_ratelimited(ctrl->dev, "SWR new slave attached\n");
+ 				ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &slave_status);
+-				if (ctrl->slave_status == slave_status) {
++				if (ctrl->slave_status == slave_status &&
++				    !(ctrl->tasha && value == BIT(11))) {
+ 					dev_dbg(ctrl->dev, "Slave status not changed %x\n",
+ 						slave_status);
+ 				} else {
+@@ -909,7 +945,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+ 			       &intr_sts);
+ 		intr_sts_masked = intr_sts & ctrl->intr_mask;
+-	} while (intr_sts_masked);
++	} while (intr_sts_masked && ++loops < 64);
+ 
+ 	clk_disable_unprepare(ctrl->hclk);
+ 	return ret;
+@@ -935,10 +971,49 @@ static bool swrm_wait_for_frame_gen_enabled(struct qcom_swrm_ctrl *ctrl)
+ 	return false;
+ }
+ 
++static int qcom_swrm_tasha_init(struct qcom_swrm_ctrl *ctrl)
++{
++	u32 val;
++	int i;
++	/* Register sequence from the original Tasha SWR master. */
++	static const struct { u32 reg, val; } init[] = {
++		{ SWRM_MCP_FRAME_CTRL_BANK_ADDR(0), BIT(16) }, /* 48 rows, 2 cols, SSP=1 */
++		{ SWRM_ENUMERATOR_CFG_ADDR, 1 },
++		{ SWRM_V1_3_INTERRUPT_CLEAR, 0x1ffff },
++		{ SWRM_CMD_FIFO_CFG_ADDR, 3 },
++		{ SWRM_COMP_CFG_ADDR, 2 },
++		{ SWRM_COMP_CFG_ADDR, 3 },
++	};
++
++	if (ctrl->reg_read(ctrl, SWRM_COMP_PARAMS, &val))
++		return -EIO;
++	ctrl->wr_fifo_depth = FIELD_GET(SWRM_COMP_PARAMS_WR_FIFO_DEPTH, val);
++	if (!ctrl->wr_fifo_depth)
++		return -ENODEV;
++	if (ctrl->reg_read(ctrl, SWRM_MCP_CFG_ADDR, &val))
++		return -EIO;
++	u32p_replace_bits(&val, SWRM_DEF_CMD_NO_PINGS, SWRM_MCP_CFG_MAX_NUM_OF_CMD_NO_PINGS_BMSK);
++	if (ctrl->reg_write(ctrl, SWRM_MCP_CFG_ADDR, val))
++		return -EIO;
++	ctrl->slave_status = 0;
++	ctrl->intr_mask = 0x1fffd;
++	for (i = 0; i < ARRAY_SIZE(init); i++)
++		if (ctrl->reg_write(ctrl, init[i].reg, init[i].val))
++			return -EIO;
++	if (ctrl->reg_write(ctrl, SWRM_V1_3_INTERRUPT_MASK_ADDR, ctrl->intr_mask))
++		return -EIO;
++	dev_info(ctrl->dev, "Tasha SoundWire master initialized, FIFO depth=%u\n",
++		 ctrl->wr_fifo_depth);
++	return 0;
++}
++
+ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	u32 val;
+ 
++	if (ctrl->tasha)
++		return qcom_swrm_tasha_init(ctrl);
++
+ 	/* Clear Rows and Cols */
+ 	val = FIELD_PREP(SWRM_MCP_FRAME_CTRL_BANK_ROW_CTRL_BMSK, ctrl->rows_index);
+ 	val |= FIELD_PREP(SWRM_MCP_FRAME_CTRL_BANK_COL_CTRL_BMSK, ctrl->cols_index);
+@@ -1502,14 +1577,17 @@ static int qcom_swrm_get_port_config(struct qcom_swrm_ctrl *ctrl)
+ 	struct qcom_swrm_port_config *pcfg;
+ 	int i, ret, val;
+ 
+-	ctrl->reg_read(ctrl, SWRM_COMP_PARAMS, &val);
++	if (ctrl->reg_read(ctrl, SWRM_COMP_PARAMS, &val))
++		return -EIO;
+ 
+ 	ctrl->num_dout_ports = FIELD_GET(SWRM_COMP_PARAMS_DOUT_PORTS_MASK, val);
+ 	ctrl->num_din_ports = FIELD_GET(SWRM_COMP_PARAMS_DIN_PORTS_MASK, val);
+ 
+ 	ret = of_property_read_u32(np, "qcom,din-ports", &val);
+ 	if (!ret) { /* only if present */
+-		if (val != ctrl->num_din_ports) {
++		if (ctrl->tasha && val > ctrl->num_din_ports)
++			return -EINVAL;
++		if (!ctrl->tasha && val != ctrl->num_din_ports) {
+ 			dev_err(ctrl->dev, "din-ports (%d) mismatch with controller (%d)",
+ 				val, ctrl->num_din_ports);
+ 		}
+@@ -1519,7 +1597,9 @@ static int qcom_swrm_get_port_config(struct qcom_swrm_ctrl *ctrl)
+ 
+ 	ret = of_property_read_u32(np, "qcom,dout-ports", &val);
+ 	if (!ret) { /* only if present */
+-		if (val != ctrl->num_dout_ports) {
++		if (ctrl->tasha && val > ctrl->num_dout_ports)
++			return -EINVAL;
++		if (!ctrl->tasha && val != ctrl->num_dout_ports) {
+ 			dev_err(ctrl->dev, "dout-ports (%d) mismatch with controller (%d)",
+ 				val, ctrl->num_dout_ports);
+ 		}
+@@ -1631,6 +1711,9 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
+ 
+ 	data = of_device_get_match_data(dev);
++	ctrl->dev = dev;
++	ctrl->tasha = data == &swrm_tasha_data;
++	mutex_init(&ctrl->bridge_lock);
+ 	ctrl->ee = data->ee;
+ 	ctrl->max_reg = data->max_reg;
+ 	ctrl->reg_layout = data->reg_layout;
+@@ -1647,6 +1730,8 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 		if (!ctrl->regmap)
+ 			return -EINVAL;
+ 	} else {
++		if (ctrl->tasha)
++			return -EINVAL;
+ 		ctrl->reg_read = qcom_swrm_cpu_reg_read;
+ 		ctrl->reg_write = qcom_swrm_cpu_reg_write;
+ 		ctrl->mmio = devm_platform_ioremap_resource(pdev, 0);
+@@ -1675,7 +1760,9 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 		goto err_init;
+ 	}
+ 
+-	clk_prepare_enable(ctrl->hclk);
++	ret = clk_prepare_enable(ctrl->hclk);
++	if (ret)
++		return dev_err_probe(dev, ret, "unable to enable iface clock\n");
+ 
+ 	ctrl->dev = dev;
+ 	dev_set_drvdata(&pdev->dev, ctrl);
+@@ -1688,6 +1775,31 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	ctrl->bus.compute_params = &qcom_swrm_compute_params;
+ 	ctrl->bus.clk_stop_timeout = 300;
+ 
++	/* Read version before parsing version-dependent port properties. */
++	if (ctrl->reg_read(ctrl, SWRM_COMP_HW_VERSION, &ctrl->version)) {
++		ret = -EIO;
++		goto err_clk;
++	}
++	if (ctrl->tasha) {
++		if (ctrl->reg_read(ctrl, SWRM_COMP_PARAMS, &val)) {
++			ret = -EIO;
++			goto err_clk;
++		}
++		dev_info(dev, "Tasha bridge: version=%#010x params=%#010x\n",
++			 ctrl->version, val);
++		if (ctrl->version < 0x01000000 || ctrl->version > SWRM_VERSION_1_3_0 ||
++		    !FIELD_GET(SWRM_COMP_PARAMS_WR_FIFO_DEPTH, val)) {
++			ret = -ENODEV;
++			dev_err(dev, "Unverified Tasha master version or FIFO layout\n");
++			goto err_clk;
++		}
++		/* Do not permit IRQs until sdw_bus_master_add has initialized the bus. */
++		if (ctrl->reg_write(ctrl, SWRM_V1_3_INTERRUPT_MASK_ADDR, 0) ||
++		    ctrl->reg_write(ctrl, SWRM_V1_3_INTERRUPT_CLEAR, 0x1ffff)) {
++			ret = -EIO;
++			goto err_clk;
++		}
++	}
+ 	ret = qcom_swrm_get_port_config(ctrl);
+ 	if (ret)
+ 		goto err_clk;
+@@ -1710,7 +1822,6 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	prop->default_col = data->default_cols;
+ 	prop->default_row = data->default_rows;
+ 
+-	ctrl->reg_read(ctrl, SWRM_COMP_HW_VERSION, &ctrl->version);
+ 	qcom_swrm_set_ee_register_layout(ctrl, data);
+ 
+ 	ret = devm_request_threaded_irq(dev, ctrl->irq, NULL,
+@@ -1737,7 +1848,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 
+ 	ctrl->bus.controller_id = -1;
+ 
+-	if (ctrl->version > SWRM_VERSION_1_3_0) {
++	if (!ctrl->tasha && ctrl->version > SWRM_VERSION_1_3_0) {
+ 		ctrl->reg_read(ctrl, SWRM_COMP_MASTER_ID, &val);
+ 		ctrl->bus.controller_id = val;
+ 	}
+@@ -1749,9 +1860,14 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 		goto err_clk;
+ 	}
+ 
+-	qcom_swrm_init(ctrl);
+-	wait_for_completion_timeout(&ctrl->enumeration,
+-				    msecs_to_jiffies(TIMEOUT_MS));
++	ret = qcom_swrm_init(ctrl);
++	if (ret)
++		goto err_master_add;
++	if (!wait_for_completion_timeout(&ctrl->enumeration,
++					 msecs_to_jiffies(TIMEOUT_MS)) && ctrl->tasha)
++		dev_info(dev, "Tasha: awaiting amplifier attachment\n");
++	if (ctrl->tasha && !ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val))
++		dev_info(dev, "Tasha slave status=%#010x\n", val);
+ 	ret = qcom_swrm_register_dais(ctrl);
+ 	if (ret)
+ 		goto err_master_add;
+@@ -1765,6 +1881,9 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
++	/* Initial Tasha bus qualification: no unverified clock-stop/reset sequence. */
++	if (ctrl->tasha)
++		pm_runtime_forbid(dev);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ 	ctrl->debugfs = debugfs_create_dir("qualcomm-sdw", ctrl->bus.debugfs);
+@@ -1775,6 +1894,11 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_master_add:
++	if (ctrl->tasha) {
++		ctrl->reg_write(ctrl, SWRM_V1_3_INTERRUPT_MASK_ADDR, 0);
++		synchronize_irq(ctrl->irq);
++		ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR, 0);
++	}
+ 	sdw_bus_master_delete(&ctrl->bus);
+ err_clk:
+ 	clk_disable_unprepare(ctrl->hclk);
+@@ -1786,6 +1910,12 @@ static void qcom_swrm_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
+ 
++	if (ctrl->tasha) {
++		pm_runtime_disable(&pdev->dev);
++		ctrl->reg_write(ctrl, SWRM_V1_3_INTERRUPT_MASK_ADDR, 0);
++		synchronize_irq(ctrl->irq);
++		ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR, 0);
++	}
+ 	sdw_bus_master_delete(&ctrl->bus);
+ 	clk_disable_unprepare(ctrl->hclk);
+ }
+@@ -1904,6 +2034,7 @@ static const struct dev_pm_ops swrm_dev_pm_ops = {
+ };
+ 
+ static const struct of_device_id qcom_swrm_of_match[] = {
++	{ .compatible = "qcom,wcd9335-soundwire", .data = &swrm_tasha_data },
+ 	{ .compatible = "qcom,soundwire-v1.3.0", .data = &swrm_v1_3_data },
+ 	{ .compatible = "qcom,soundwire-v1.5.1", .data = &swrm_v1_5_data },
+ 	{ .compatible = "qcom,soundwire-v1.6.0", .data = &swrm_v1_6_data },
+diff --git a/sound/soc/codecs/wcd9335.c b/sound/soc/codecs/wcd9335.c
+index 210b0ec..7c52bba 100644
+--- a/sound/soc/codecs/wcd9335.c
++++ b/sound/soc/codecs/wcd9335.c
+@@ -11,6 +11,9 @@
+ #include <linux/bitops.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/of_platform.h>
++#include <linux/mutex.h>
+ #include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/slimbus.h>
+@@ -295,11 +298,21 @@ struct wcd_slim_codec_dai_data {
+ 	struct slim_stream_runtime *sruntime;
+ };
+ 
++/* Tasha v2.0 SoundWire bridge, as documented by the LG downstream driver. */
++#define WCD9335_SWR_BRIDGE_FIRST 0x0c29
++#define WCD9335_SWR_BRIDGE_LAST  0x0c38
++#define WCD9335_SWR_CONTROL     0x0d43
++#define WCD9335_NPL_DLY_TEST_1  0x803b
++#define WCD9335_IRQ_SOUNDWIRE   20
++
+ struct wcd9335_codec {
+ 	struct device *dev;
+ 	struct clk *mclk;
+ 	struct clk *native_clk;
+ 	u32 mclk_rate;
++	struct clk_hw swr_clk;
++	struct mutex mclk_lock;
++	bool initialized;
+ 
+ 	struct slim_device *slim;
+ 	struct slim_device *slim_ifc_dev;
+@@ -4030,11 +4043,9 @@ static void wcd9335_teardown_irqs(struct wcd9335_codec *wcd)
+ static void wcd9335_cdc_sido_ccl_enable(struct wcd9335_codec *wcd,
+ 					bool ccl_flag)
+ {
+-	struct snd_soc_component *comp = wcd->component;
+-
+ 	if (ccl_flag) {
+ 		if (++wcd->sido_ccl_cnt == 1)
+-			snd_soc_component_write(comp, WCD9335_SIDO_SIDO_CCL_10,
++			regmap_write(wcd->regmap, WCD9335_SIDO_SIDO_CCL_10,
+ 					WCD9335_SIDO_SIDO_CCL_DEF_VALUE);
+ 	} else {
+ 		if (wcd->sido_ccl_cnt == 0) {
+@@ -4042,7 +4053,7 @@ static void wcd9335_cdc_sido_ccl_enable(struct wcd9335_codec *wcd,
+ 			return;
+ 		}
+ 		if (--wcd->sido_ccl_cnt == 0)
+-			snd_soc_component_write(comp, WCD9335_SIDO_SIDO_CCL_10,
++			regmap_write(wcd->regmap, WCD9335_SIDO_SIDO_CCL_10,
+ 				WCD9335_SIDO_SIDO_CCL_10_ICHARG_PWR_SEL_C320FF);
+ 	}
+ }
+@@ -4161,35 +4172,115 @@ static int wcd9335_disable_master_bias(struct wcd9335_codec *wcd)
+ }
+ 
+ static int wcd9335_cdc_req_mclk_enable(struct wcd9335_codec *wcd,
+-				     bool enable)
++                                     bool enable)
+ {
+ 	int ret = 0;
+ 
++	/* Take the CCF reference outside the codec mutex to avoid lock inversion. */
+ 	if (enable) {
+-		wcd9335_cdc_sido_ccl_enable(wcd, true);
+ 		ret = clk_prepare_enable(wcd->mclk);
++		if (ret)
++			return ret;
++		mutex_lock(&wcd->mclk_lock);
++		wcd9335_cdc_sido_ccl_enable(wcd, true);
++		wcd9335_enable_master_bias(wcd);
++		ret = wcd9335_enable_mclk(wcd);
+ 		if (ret) {
+-			dev_err(wcd->dev, "%s: ext clk enable failed\n",
+-				__func__);
+-			goto err;
++			wcd9335_disable_master_bias(wcd);
++			wcd9335_cdc_sido_ccl_enable(wcd, false);
+ 		}
+-		/* get BG */
+-		wcd9335_enable_master_bias(wcd);
+-		/* get MCLK */
+-		wcd9335_enable_mclk(wcd);
+-
++		mutex_unlock(&wcd->mclk_lock);
++		if (ret)
++			clk_disable_unprepare(wcd->mclk);
+ 	} else {
+-		/* put MCLK */
++		mutex_lock(&wcd->mclk_lock);
+ 		wcd9335_disable_mclk(wcd);
+-		/* put BG */
+ 		wcd9335_disable_master_bias(wcd);
+-		clk_disable_unprepare(wcd->mclk);
+ 		wcd9335_cdc_sido_ccl_enable(wcd, false);
++		mutex_unlock(&wcd->mclk_lock);
++		clk_disable_unprepare(wcd->mclk);
+ 	}
+-err:
+ 	return ret;
+ }
+ 
++static int wcd9335_swr_clk_prepare(struct clk_hw *hw)
++{
++	struct wcd9335_codec *wcd = container_of(hw, struct wcd9335_codec, swr_clk);
++	int ret;
++
++	ret = regmap_update_bits(wcd->regmap, WCD9335_NPL_DLY_TEST_1, 0x10, 0);
++	if (ret)
++		return ret;
++	ret = wcd9335_cdc_req_mclk_enable(wcd, true);
++	if (ret)
++		goto restore_npl;
++	ret = regmap_update_bits(wcd->regmap, WCD9335_CODEC_RPM_CLK_GATE,
++				 WCD9335_CODEC_RPM_CLK_GATE_MCLK_GATE_MASK, 0);
++	if (!ret)
++		ret = regmap_update_bits(wcd->regmap, WCD9335_CODEC_RPM_CLK_MCLK_CFG,
++				 WCD9335_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK,
++				 WCD9335_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ);
++	if (!ret)
++		ret = regmap_update_bits(wcd->regmap, WCD9335_SWR_CONTROL, 1, 1);
++	if (!ret)
++		return 0;
++	wcd9335_cdc_req_mclk_enable(wcd, false);
++restore_npl:
++	regmap_update_bits(wcd->regmap, WCD9335_NPL_DLY_TEST_1, 0x10, 0x10);
++	return ret;
++}
++
++static void wcd9335_swr_clk_unprepare(struct clk_hw *hw)
++{
++	struct wcd9335_codec *wcd = container_of(hw, struct wcd9335_codec, swr_clk);
++
++	regmap_update_bits(wcd->regmap, WCD9335_SWR_CONTROL, 1, 0);
++	wcd9335_cdc_req_mclk_enable(wcd, false);
++	regmap_update_bits(wcd->regmap, WCD9335_NPL_DLY_TEST_1, 0x10, 0x10);
++}
++
++static unsigned long wcd9335_swr_clk_recalc_rate(struct clk_hw *hw,
++                                                unsigned long parent_rate)
++{
++	return 9600000;
++}
++
++static const struct clk_ops wcd9335_swr_clk_ops = {
++	.prepare = wcd9335_swr_clk_prepare,
++	.unprepare = wcd9335_swr_clk_unprepare,
++	.recalc_rate = wcd9335_swr_clk_recalc_rate,
++};
++
++static int wcd9335_register_soundwire(struct wcd9335_codec *wcd)
++{
++	struct device *dev = wcd->dev;
++	struct clk_init_data init = {
++		.ops = &wcd9335_swr_clk_ops,
++	};
++	struct device_node *child;
++	int ret;
++
++	child = of_get_compatible_child(dev->of_node, "qcom,wcd9335-soundwire");
++	if (!child)
++		return 0;
++	if (!of_device_is_available(child)) {
++		of_node_put(child);
++		return 0;
++	}
++	of_node_put(child);
++	init.name = devm_kasprintf(dev, GFP_KERNEL, "%s-swr", dev_name(dev));
++	if (!init.name)
++		return -ENOMEM;
++	wcd->swr_clk.init = &init;
++	ret = devm_clk_hw_register(dev, &wcd->swr_clk);
++	if (ret)
++		return ret;
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &wcd->swr_clk);
++	if (ret)
++		return ret;
++	return devm_of_platform_populate(dev);
++}
++
+ static void wcd9335_codec_apply_sido_voltage(struct wcd9335_codec *wcd,
+ 					     enum wcd9335_sido_voltage req_mv)
+ {
+@@ -4895,6 +4986,7 @@ static bool wcd9335_is_volatile_register(struct device *dev, unsigned int reg)
+ {
+ 	switch (reg) {
+ 	case WCD9335_INTR_PIN1_STATUS0...WCD9335_INTR_PIN2_CLEAR3:
++	case WCD9335_SWR_BRIDGE_FIRST...WCD9335_SWR_BRIDGE_LAST:
+ 	case WCD9335_ANA_MBHC_RESULT_3:
+ 	case WCD9335_ANA_MBHC_RESULT_2:
+ 	case WCD9335_ANA_MBHC_RESULT_1:
+@@ -4944,6 +5036,15 @@ static const struct regmap_config wcd9335_ifc_regmap_config = {
+ };
+ 
+ static const struct regmap_irq wcd9335_codec_irqs[] = {
++	[WCD9335_IRQ_SOUNDWIRE] = {
++		.reg_offset = 2,
++		.mask = BIT(4),
++		.type = {
++			.type_reg_offset = 2,
++			.types_supported = IRQ_TYPE_EDGE_BOTH,
++			.type_reg_mask = BIT(4),
++		},
++	},
+ 	/* INTR_REG 0 */
+ 	[WCD9335_IRQ_SLIMBUS] = {
+ 		.reg_offset = 0,
+@@ -5083,6 +5184,7 @@ static int wcd9335_slim_probe(struct slim_device *slim)
+ 		return	-ENOMEM;
+ 
+ 	wcd->dev = dev;
++	mutex_init(&wcd->mclk_lock);
+ 	ret = wcd9335_parse_dt(wcd);
+ 	if (ret)
+ 		return ret;
+@@ -5112,6 +5214,8 @@ static int wcd9335_slim_status(struct slim_device *sdev,
+ 	int ret;
+ 
+ 	wcd = dev_get_drvdata(dev);
++	if (status != SLIM_DEVICE_STATUS_UP || wcd->initialized)
++		return 0;
+ 
+ 	ifc_dev_np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
+ 	if (!ifc_dev_np) {
+@@ -5162,7 +5266,14 @@ static int wcd9335_slim_status(struct slim_device *sdev,
+ 		return ret;
+ 	}
+ 
+-	wcd9335_probe(wcd);
++	ret = wcd9335_probe(wcd);
++	if (ret)
++		return ret;
++	wcd->initialized = true;
++	/* A failed experimental speaker bus must not remove the working codec. */
++	ret = wcd9335_register_soundwire(wcd);
++	if (ret)
++		dev_warn(dev, "SoundWire child registration failed: %d\n", ret);
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/codecs/wsa881x.c b/sound/soc/codecs/wsa881x.c
+index f6cba55..d33e1b4 100644
+--- a/sound/soc/codecs/wsa881x.c
++++ b/sound/soc/codecs/wsa881x.c
+@@ -5,6 +5,7 @@
+ #include <linux/bitops.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/pm_runtime.h>
+@@ -1070,8 +1071,28 @@ static int wsa881x_update_status(struct sdw_slave *slave,
+ 	if (status == SDW_SLAVE_UNATTACHED)
+ 		wsa881x->hw_init = false;
+ 
+-	if (status == SDW_SLAVE_ATTACHED && slave->dev_num > 0)
++	if (status == SDW_SLAVE_ATTACHED && slave->dev_num > 0) {
++		if (of_device_is_compatible(slave->bus->dev->of_node,
++					    "qcom,wcd9335-soundwire")) {
++			unsigned int id[4];
++			int i, ret;
++
++			/* AUDIO04 qualifies this older bus before enabling any PA path. */
++			for (i = 0; i < ARRAY_SIZE(id); i++) {
++				ret = regmap_read(wsa881x->regmap, WSA881X_CHIP_ID0 + i,
++						  &id[i]);
++				if (ret) {
++					dev_err(&slave->dev, "Tasha WSA chip ID%d read failed: %d\n", i, ret);
++					return ret;
++				}
++			}
++			dev_info(&slave->dev, "Tasha WSA chip IDs %02x %02x %02x %02x, device %u\n",
++				 id[0], id[1], id[2], id[3], slave->dev_num);
++			/* Do not program the amplifier's tuning or enable the PA yet. */
++			return 0;
++		}
+ 		wsa881x_init(wsa881x);
++	}
+ 
+ 	return 0;
+ }

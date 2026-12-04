@@ -1,0 +1,563 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index bab566f..37c0dda 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -31,6 +31,19 @@
+ 	qcom,board-id = <0xc08 0x0>;
+ };
+ 
++/* POWER01: use existing bootloader FG profile and observe SMBCHG only. */
++&spmi_bus {
++	pmic@2 {
++		h918_power: power-supply@4000 {
++			compatible = "lge,h918-pmi8996-power";
++			reg = <0x4000>, <0x4100>, <0x4400>,
++			      <0x1000>, <0x1200>, <0x1300>, <0x1400>, <0x1600>;
++			reg-names = "soc", "batt", "memif", "chgr", "bat-if",
++				    "usb", "dc", "misc";
++		};
++	};
++};
++
+ /*
+  * Stage 1A: Enable the PMICs and basic UFS host/PHY.
+  * The voltage values follow MSM8996 peer board configurations and are
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index ee7dc5f..1abf16f 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1203,4 +1203,12 @@ config MACSMC_POWER
+ 
+ 	  Say Y or M here if you have an Apple Silicon based Mac.
+ 
++config BATTERY_H918_PMI8996
++	tristate "LG H918 PMI8996 battery and charger telemetry"
++	depends on OF && MFD_SPMI_PMIC
++	help
++	  Expose the retained PMI8996 fuel-gauge profile and SMBCHG status
++	  on the LG V20 H918. Does not configure charging or load a profile.
++	  The initial implementation supports FG MEMIF digital revision 3.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d10..a18229d 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -135,3 +135,4 @@ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
++obj-$(CONFIG_BATTERY_H918_PMI8996) += h918_pmi8996_power.o
+diff --git a/drivers/power/supply/h918_pmi8996_power.c b/drivers/power/supply/h918_pmi8996_power.c
+new file mode 100644
+index 0000000..fbece56
+--- /dev/null
++++ b/drivers/power/supply/h918_pmi8996_power.c
+@@ -0,0 +1,507 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* H918 PMI8996 retained-profile telemetry. No charger/profile writes.
++ * The Gen2 FG IMA access protocol and scaling follow LG's qpnp-fg.c.
++ */
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++#include <linux/unaligned.h>
++
++#define FG_SOC 0x4000
++#define FG_BATT 0x4100
++#define FG_MEM 0x4400
++#define CHGR 0x1000
++#define BATIF 0x1200
++#define USBIN 0x1300
++#define DCIN 0x1400
++#define MISC 0x1600
++#define RT_STS 0x10
++#define IMA_CFG (FG_MEM + 0x50)
++#define IMA_CTL (FG_MEM + 0x51)
++#define IMA_OPR (FG_MEM + 0x54)
++#define IMA_EXP (FG_MEM + 0x55)
++#define IMA_HW (FG_MEM + 0x56)
++#define IMA_BEAT (FG_MEM + 0x57)
++#define IMA_ADDR (FG_MEM + 0x61)
++#define IMA_RD (FG_MEM + 0x67)
++#define IMA_REQ (BIT(7) | BIT(5))
++#define IMA_READY BIT(1)
++#define IMA_ERRORS 0xfb
++
++struct h918_sample {
++	int present, usb_present, usb_online, dc_online, status, health, type;
++	int uv, ua, temp, capacity, design, learned;
++	int fcc, fv, icl, aicl, usb_type;
++	unsigned int hvdcp, input;
++	u64 timestamp;
++	bool status_valid, gauge_valid, soc_valid, design_valid, learned_valid, limits_valid;
++};
++
++struct h918_power {
++	struct device *dev;
++	struct regmap *map;
++	struct mutex lock;
++	struct delayed_work work;
++	struct power_supply *battery, *usb, *dc;
++	struct h918_sample sample;
++	bool ima_fault;
++};
++
++static int h918_ima_ready(struct h918_power *p)
++{
++	unsigned int v;
++
++	usleep_range(40, 60);
++	return regmap_read_poll_timeout(p->map, IMA_OPR, v,
++					v & IMA_READY, 5000, 1500000);
++}
++
++/* Only aligned four-byte SRAM reads. Never select write mode or write data. */
++static int h918_ima_word(struct h918_power *p, u16 addr, u8 *data)
++{
++	u8 a[2];
++	unsigned int exp;
++	int ret;
++
++	if (addr < 0x400 || addr > 0x5fc || (addr & 3))
++		return -EINVAL;
++	put_unaligned_le16(addr, a);
++	ret = regmap_bulk_write(p->map, IMA_ADDR, a, sizeof(a));
++	if (ret)
++		return ret;
++	ret = h918_ima_ready(p);
++	if (ret)
++		return ret;
++	ret = regmap_bulk_read(p->map, IMA_RD, data, 4);
++	if (ret)
++		return ret;
++	ret = h918_ima_ready(p);
++	if (ret)
++		return ret;
++	ret = regmap_read(p->map, IMA_EXP, &exp);
++	if (ret)
++		return ret;
++	return (exp & IMA_ERRORS) ? -EIO : 0;
++}
++
++/* Access requests are always released. Do not attempt vendor IACS recovery
++ * (which can write data windows) or reset the gauge if an exception occurs.
++ */
++static int h918_gauge(struct h918_power *p, struct h918_sample *s)
++{
++	u8 temp[4], vi[8], profile[4], nom[4], learned[4], soc[2];
++	unsigned int cfg, exp, hw, before, after;
++	int ret, release, tries;
++
++	if (p->ima_fault)
++		return -EIO;
++	for (tries = 0; tries < 3; tries++) {
++		ret = regmap_read_poll_timeout(p->map, IMA_CFG, cfg,
++						!(cfg & BIT(7)), 4000, 24000);
++		if (ret)
++			return ret;
++		ret = regmap_read(p->map, IMA_EXP, &exp);
++		if (ret)
++			return ret;
++		ret = regmap_read(p->map, IMA_HW, &hw);
++		if (ret)
++			return ret;
++		if ((exp & IMA_ERRORS) || ((hw & 0xf) != (hw >> 4)))
++			return -EIO;
++
++		ret = regmap_update_bits(p->map, IMA_CFG, IMA_REQ, IMA_REQ);
++		if (ret)
++			goto release_access;
++		ret = regmap_write(p->map, IMA_CTL, 0);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_ready(p);
++		if (ret)
++			goto release_access;
++		ret = regmap_read(p->map, IMA_BEAT, &before);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_word(p, 0x550, temp);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_word(p, 0x5cc, vi);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_word(p, 0x5d0, vi + 4);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_word(p, 0x53c, profile);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_word(p, 0x4f4, nom);
++		if (ret)
++			goto release_access;
++		ret = h918_ima_word(p, 0x5e4, learned);
++		if (ret)
++			goto release_access;
++		ret = regmap_read(p->map, IMA_BEAT, &after);
++		if (!ret && ((before ^ after) & 0xf))
++			ret = -EAGAIN;
++release_access:
++		/* Release both IMA access bits, as in the vendor driver. */
++		release = regmap_update_bits(p->map, IMA_CFG, IMA_REQ,
++					     0);
++		if (release) {
++			p->ima_fault = true;
++			dev_err(p->dev, "POWER01: IMA release failed; polling disabled: %d\n", release);
++			return release;
++		}
++		if (ret != -EAGAIN)
++			break;
++	}
++	if (ret)
++		return ret;
++
++	/* OEM ADC scaling: 152.587 uV/uA per LSB; current charging is
++	 * negative in the vendor gauge, positive in the Linux supply ABI.
++	 */
++	s->uv = div_u64((u64)get_unaligned_le16(vi + 1) * 152587, 1000);
++	s->ua = -div_s64((s64)(s16)get_unaligned_le16(vi + 3) * 152587, 1000);
++	s->temp = (int)get_unaligned_le16(temp + 2) * 625 / 1000 - 2730;
++	s->design = (int)get_unaligned_le16(nom) * 1000;
++	if (s->uv < 2000000 || s->uv > 5000000 || s->temp < -600 || s->temp > 1500)
++		return -ERANGE;
++	s->gauge_valid = true;
++	/* No synthetic 50% fallback. Profile bit alone does not prove battery ID. */
++	if (!(profile[0] & BIT(0)))
++		return 0;
++	s->design_valid = s->design >= 1000000 && s->design <= 6000000;
++	s->learned = (int)(s16)get_unaligned_le16(learned) * 1000;
++	s->learned_valid = s->design_valid && s->learned >= s->design / 2 &&
++			   s->learned <= s->design * 3 / 2;
++	for (tries = 0; tries < 5; tries++) {
++		ret = regmap_bulk_read(p->map, FG_SOC + 0x09, soc, sizeof(soc));
++		if (ret)
++			return ret;
++		if (soc[0] == soc[1]) {
++			s->capacity = DIV_ROUND_CLOSEST((int)soc[0] * 100, 255);
++			s->soc_valid = true;
++			return 0;
++		}
++	}
++	return -EAGAIN;
++}
++
++static int h918_status(struct h918_power *p, struct h918_sample *s)
++{
++	unsigned int fg, bat, usb, input, dc, chg, rt, type;
++	int ret;
++
++#define H918_READ(a, v) do { ret = regmap_read(p->map, (a), &(v)); if (ret) return ret; } while (0)
++	H918_READ(FG_BATT + RT_STS, fg);
++	H918_READ(BATIF + RT_STS, bat);
++	H918_READ(USBIN + RT_STS, usb);
++	H918_READ(USBIN + 0x0d, input);
++	H918_READ(DCIN + RT_STS, dc);
++	H918_READ(CHGR + 0x0e, chg);
++	H918_READ(CHGR + RT_STS, rt);
++#undef H918_READ
++	s->present = !(fg & BIT(6)) && !(bat & (BIT(6) | BIT(7)));
++	s->input = input;
++	s->usb_present = !!(usb & BIT(2));
++	s->usb_online = s->usb_present && !(usb & BIT(1)) && !!(input & GENMASK(5, 3));
++	s->dc_online = !(dc & (BIT(0) | BIT(1)));
++	type = (chg >> 1) & 3;
++	s->type = type == 1 ? POWER_SUPPLY_CHARGE_TYPE_TRICKLE :
++		   type == 2 ? POWER_SUPPLY_CHARGE_TYPE_FAST :
++		   type == 3 ? POWER_SUPPLY_CHARGE_TYPE_STANDARD : POWER_SUPPLY_CHARGE_TYPE_NONE;
++	if (!s->present)
++		s->status = POWER_SUPPLY_STATUS_UNKNOWN;
++	else if (!s->usb_online && !s->dc_online)
++		s->status = POWER_SUPPLY_STATUS_DISCHARGING;
++	else if (rt & BIT(7))
++		s->status = POWER_SUPPLY_STATUS_FULL;
++	else if ((chg & BIT(3)) || !type)
++		s->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	else
++		s->status = POWER_SUPPLY_STATUS_CHARGING;
++	if (!s->present)
++		s->health = POWER_SUPPLY_HEALTH_UNKNOWN;
++	else if (bat & BIT(4))
++		s->health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	else if (bat & BIT(0))
++		s->health = POWER_SUPPLY_HEALTH_OVERHEAT;
++	else if (bat & BIT(2))
++		s->health = POWER_SUPPLY_HEALTH_COLD;
++	else if (bat & BIT(1))
++		s->health = POWER_SUPPLY_HEALTH_WARM;
++	else if (bat & BIT(3))
++		s->health = POWER_SUPPLY_HEALTH_COOL;
++	else
++		s->health = POWER_SUPPLY_HEALTH_GOOD;
++	s->status_valid = true;
++	return 0;
++}
++
++/* Decode existing hardware settings, never change them. */
++static void h918_limits(struct h918_power *p, struct h918_sample *s)
++{
++	static const int ma[] = {
++		300, 400, 500, 600, 700, 800, 900, 1000,
++		1100, 1200, 1300, 1400, 1450, 1500, 1550, 1600,
++		1700, 1800, 1900, 1950, 2000, 2050, 2100, 2200,
++		2300, 2400, 2500, 2600, 2700, 2800, 2900, 3000,
++	};
++	unsigned int fcc, fv, icl, aicl, type, hvdcp;
++
++	if (regmap_read(p->map, CHGR + 0xf2, &fcc) ||
++	    regmap_read(p->map, CHGR + 0xf4, &fv) ||
++	    regmap_read(p->map, USBIN + 0xf2, &icl) ||
++	    regmap_read(p->map, USBIN + 0x07, &aicl) ||
++	    regmap_read(p->map, MISC + 0x08, &type) ||
++	    regmap_read(p->map, USBIN + 0x0c, &hvdcp))
++		return;
++	fv &= 0x3f;
++	s->fcc = ma[fcc & 31] * 1000;
++	s->icl = ma[icl & 31] * 1000;
++	s->aicl = (aicl & BIT(6)) ? 0 : ma[aicl & 31] * 1000;
++	s->hvdcp = hvdcp;
++	s->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	if (s->usb_present) {
++		if (type & BIT(4))
++			s->usb_type = POWER_SUPPLY_USB_TYPE_SDP;
++		else if (type & BIT(6))
++			s->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
++		else if (type & BIT(7))
++			s->usb_type = POWER_SUPPLY_USB_TYPE_CDP;
++	}
++	if (fv < 5 || fv > 0x33)
++		return;
++	s->fv = (fv <= 0x2a ? 3600 + (fv - 5) * 20 :
++		 fv <= 0x2c ? 4340 + (fv - 0x2a) * 10 :
++		 4360 + (fv - 0x2c) * 20) * 1000;
++	s->limits_valid = true;
++}
++
++static enum power_supply_property h918_bat_props[] = {
++	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_TECHNOLOGY, POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL, POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_SCOPE, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++};
++static enum power_supply_property h918_usb_props[] = {
++	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++};
++static enum power_supply_property h918_input_props[] = {
++	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_ONLINE,
++};
++
++static int h918_get(struct power_supply *psy, enum power_supply_property prop,
++		    union power_supply_propval *v)
++{
++	struct h918_power *p = power_supply_get_drvdata(psy);
++	struct h918_sample s;
++
++	mutex_lock(&p->lock);
++	s = p->sample;
++	mutex_unlock(&p->lock);
++	if (!s.status_valid || ktime_get_boottime_seconds() - s.timestamp > 15)
++		return -ENODATA;
++	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY) {
++		if (psy->desc->type == POWER_SUPPLY_TYPE_USB &&
++		    (prop == POWER_SUPPLY_PROP_USB_TYPE || prop == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)) {
++			if (!s.limits_valid)
++				return -ENODATA;
++			v->intval = prop == POWER_SUPPLY_PROP_USB_TYPE ? s.usb_type : s.icl;
++			return 0;
++		}
++		if (prop != POWER_SUPPLY_PROP_ONLINE && prop != POWER_SUPPLY_PROP_PRESENT)
++			return -EINVAL;
++		v->intval = psy->desc->type == POWER_SUPPLY_TYPE_MAINS ? s.dc_online :
++			(prop == POWER_SUPPLY_PROP_PRESENT ? s.usb_present : s.usb_online);
++		return 0;
++	}
++	switch (prop) {
++	case POWER_SUPPLY_PROP_PRESENT: v->intval = s.present; break;
++	case POWER_SUPPLY_PROP_SCOPE: v->intval = POWER_SUPPLY_SCOPE_SYSTEM; break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		if (!s.limits_valid) return -ENODATA;
++		v->intval = s.fcc; break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		if (!s.limits_valid) return -ENODATA;
++		v->intval = s.fv; break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		if (!s.learned_valid) return -ENODATA;
++		v->intval = s.learned; break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		if (!s.learned_valid || !s.soc_valid) return -ENODATA;
++		v->intval = DIV_ROUND_CLOSEST(s.learned * s.capacity, 100); break;
++	case POWER_SUPPLY_PROP_STATUS: v->intval = s.status; break;
++	case POWER_SUPPLY_PROP_HEALTH: v->intval = s.health; break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE: v->intval = s.type; break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY: v->intval = POWER_SUPPLY_TECHNOLOGY_LION; break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		if (!s.soc_valid) return -ENODATA;
++		v->intval = s.capacity; break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (!s.design_valid) return -ENODATA;
++		v->intval = s.design; break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		if (!s.gauge_valid) return -ENODATA;
++		v->intval = s.uv; break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		if (!s.gauge_valid) return -ENODATA;
++		v->intval = s.ua; break;
++	case POWER_SUPPLY_PROP_TEMP:
++		if (!s.gauge_valid) return -ENODATA;
++		v->intval = s.temp; break;
++	default: return -EINVAL;
++	}
++	return 0;
++}
++
++static const struct power_supply_desc h918_battery_desc = {
++	.name = "h918-battery", .type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = h918_bat_props, .num_properties = ARRAY_SIZE(h918_bat_props),
++	.get_property = h918_get,
++};
++static const struct power_supply_desc h918_usb_desc = {
++	.name = "h918-usb", .type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) | BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP) | BIT(POWER_SUPPLY_USB_TYPE_CDP),
++	.properties = h918_usb_props, .num_properties = ARRAY_SIZE(h918_usb_props),
++	.get_property = h918_get,
++};
++static const struct power_supply_desc h918_dc_desc = {
++	.name = "h918-dc", .type = POWER_SUPPLY_TYPE_MAINS,
++	.properties = h918_input_props, .num_properties = ARRAY_SIZE(h918_input_props),
++	.get_property = h918_get,
++};
++
++static void h918_sample(struct h918_power *p)
++{
++	struct h918_sample s = {};
++	int ret;
++
++	ret = h918_status(p, &s);
++	if (ret)
++		dev_warn_ratelimited(p->dev, "POWER01: charger status read failed: %d\n", ret);
++	else {
++		h918_limits(p, &s);
++		ret = s.present ? h918_gauge(p, &s) : 0;
++		if (ret)
++			dev_warn_ratelimited(p->dev, "POWER01: FG sample failed: %d\n", ret);
++	}
++	s.timestamp = ktime_get_boottime_seconds();
++	mutex_lock(&p->lock);
++	if (s.limits_valid && (!p->sample.limits_valid ||
++	    s.usb_present != p->sample.usb_present || s.input != p->sample.input ||
++	    s.hvdcp != p->sample.hvdcp || s.aicl != p->sample.aicl))
++		dev_info(p->dev, "POWER01: USB present=%d online=%d type=%d input=%#x HVDCP=%#x ICL=%duA AICL=%duA FCC=%duA FV=%duV\n",
++			 s.usb_present, s.usb_online, s.usb_type, s.input, s.hvdcp,
++			 s.icl, s.aicl, s.fcc, s.fv);
++	p->sample = s;
++	mutex_unlock(&p->lock);
++}
++
++static void h918_poll(struct work_struct *work)
++{
++	struct h918_power *p = container_of(to_delayed_work(work), struct h918_power, work);
++
++	h918_sample(p);
++	power_supply_changed(p->battery);
++	power_supply_changed(p->usb);
++	power_supply_changed(p->dc);
++	schedule_delayed_work(&p->work, msecs_to_jiffies(5000));
++}
++
++static void h918_cancel(void *data)
++{
++	struct h918_power *p = data;
++
++	cancel_delayed_work_sync(&p->work);
++}
++
++static int h918_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = {};
++	struct h918_power *p;
++	unsigned int v;
++	int ret, i;
++	static const struct { unsigned int base, subtype; } id[] = {
++		{ FG_SOC, 9 }, { FG_BATT, 10 }, { FG_MEM, 12 },
++		{ CHGR, 1 }, { BATIF, 3 }, { USBIN, 4 }, { DCIN, 5 }, { MISC, 7 },
++	};
++	static char *supplied_to[] = { "h918-battery" };
++
++	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	p->dev = dev;
++	p->map = dev_get_regmap(dev->parent, NULL);
++	if (!p->map)
++		return -EPROBE_DEFER;
++	ret = regmap_read(p->map, 0x105, &v);
++	if (ret)
++		return ret;
++	if (v != 0x13)
++		return dev_err_probe(dev, -ENODEV, "POWER01: unexpected PMIC subtype %#x\n", v);
++	for (i = 0; i < ARRAY_SIZE(id); i++) {
++		ret = regmap_read(p->map, id[i].base + 5, &v);
++		if (ret)
++			return ret;
++		if (v != id[i].subtype)
++			return dev_err_probe(dev, -ENODEV, "POWER01: block %#x subtype %#x expected %#x\n",
++					     id[i].base, v, id[i].subtype);
++	}
++	ret = regmap_read(p->map, FG_MEM + 1, &v);
++	if (ret)
++		return ret;
++	if (v != 3)
++		return dev_err_probe(dev, -ENODEV, "POWER01: unsupported MEMIF digital revision %u\n", v);
++	mutex_init(&p->lock);
++	INIT_DELAYED_WORK(&p->work, h918_poll);
++	h918_sample(p);
++	cfg.drv_data = p;
++	p->battery = devm_power_supply_register(dev, &h918_battery_desc, &cfg);
++	if (IS_ERR(p->battery))
++		return PTR_ERR(p->battery);
++	cfg.supplied_to = supplied_to;
++	cfg.num_supplicants = ARRAY_SIZE(supplied_to);
++	p->usb = devm_power_supply_register(dev, &h918_usb_desc, &cfg);
++	if (IS_ERR(p->usb))
++		return PTR_ERR(p->usb);
++	p->dc = devm_power_supply_register(dev, &h918_dc_desc, &cfg);
++	if (IS_ERR(p->dc))
++		return PTR_ERR(p->dc);
++	ret = devm_add_action_or_reset(dev, h918_cancel, p);
++	if (ret)
++		return ret;
++	dev_info(dev, "POWER01: PMI8996 MEMIF rev3; charger status=%d FG sample=%d SOC=%d; no charger/profile writes\n",
++		 p->sample.status_valid, p->sample.gauge_valid, p->sample.soc_valid);
++	schedule_delayed_work(&p->work, msecs_to_jiffies(5000));
++	return 0;
++}
++
++static const struct of_device_id h918_match[] = {
++	{ .compatible = "lge,h918-pmi8996-power" }, {}
++};
++/* No MODULE_DEVICE_TABLE: load explicitly for first test. */
++static struct platform_driver h918_driver = {
++	.probe = h918_probe,
++	.driver = { .name = "h918-pmi8996-power", .of_match_table = h918_match },
++};
++module_platform_driver(h918_driver);
++MODULE_DESCRIPTION("LG H918 PMI8996 retained profile and SMBCHG telemetry");
++MODULE_LICENSE("GPL");

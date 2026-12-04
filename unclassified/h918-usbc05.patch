@@ -1,0 +1,607 @@
+diff --git a/drivers/usb/misc/h918-anx7688-diag.c b/drivers/usb/misc/h918-anx7688-diag.c
+--- a/drivers/usb/misc/h918-anx7688-diag.c
++++ b/drivers/usb/misc/h918-anx7688-diag.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* H918 USBC04: basic Type-C DRP, legacy DWC3 extcon, 5V source.
+- * LG anx7688_core.c/mi1.h hardware reference; no PD contracts or EEPROM writes.
++/* H918 USBC05: Type-C DRP, legacy DWC3 extcon, 5V source or PD sink-host.
++ * LG anx7688_core.c/mi1.h/pd.c/dp.c hardware reference; no EEPROM writes.
+  */
+ #include <linux/bitops.h>
+ #include <linux/extcon-provider.h>
+@@ -19,9 +19,28 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/power_supply.h>
++#if IS_REACHABLE(CONFIG_DRM) && IS_ENABLED(CONFIG_OF)
++#include <drm/drm_bridge.h>
++#include <drm/drm_connector.h>
++struct h918_dp_bridge {
++	struct drm_bridge bridge;
++	bool connected;
++};
++#endif
+ 
+ struct h918_anx {
+-	struct i2c_client *client;
++	struct i2c_client *client, *tcpc;
++	struct gpio_desc *sbu;
++#if IS_REACHABLE(CONFIG_DRM) && IS_ENABLED(CONFIG_OF)
++	struct drm_bridge *bridge;
++#endif
++	bool pd_contract, partner_pd, dr_requested, dp_requested, dp_entered, dp_connected;
++	bool dp_manual, dock_blocked;
++	unsigned int pd_tx, pd_rx;
++	int pd_mv, pd_ma, dock_icl, pd_response, pd_response_type;
++	int dp_hpd, dp_state, dp_bw, dp_lanes;
++	unsigned long dock_since;
+ 	struct gpio_desc *enable, *reset, *cdet, *alert;
+ 	struct regulator *avdd10, *avdd33;
+ 	struct mutex lock, control;
+@@ -244,19 +263,20 @@
+ 
+ static void anx_report(struct h918_anx *a, int attached, int orient)
+ {
+-	struct typec_partner_desc desc = { .usb_pd = false, .accessory = TYPEC_ACCESSORY_NONE };
+-	if (a->attached != attached && a->partner) {
++	struct typec_partner_desc desc = { .usb_pd = a->mode == 3 && a->pd_contract, .accessory = TYPEC_ACCESSORY_NONE };
++	if ((a->attached != attached || a->partner_pd != desc.usb_pd) && a->partner) {
+ 		typec_unregister_partner(a->partner);
+ 		a->partner = NULL;
+ 	}
+ 	if (attached && (a->attached != attached || a->orient != orient || !a->partner)) {
+-		typec_set_data_role(a->port, attached == 2 ? TYPEC_HOST : TYPEC_DEVICE);
++		typec_set_data_role(a->port, (attached == 2 || (a->mode == 3 && a->host)) ? TYPEC_HOST : TYPEC_DEVICE);
+ 		typec_set_pwr_role(a->port, attached == 2 ? TYPEC_SOURCE : TYPEC_SINK);
+ 		typec_set_vconn_role(a->port, a->vconn_on ? TYPEC_SOURCE : TYPEC_SINK);
+ 		/* Do not advertise PD or unverified sink-current capability. */
+ 		typec_set_pwr_opmode(a->port, TYPEC_PWR_MODE_USB);
+ 		if (!a->partner) {
+ 			a->partner = typec_register_partner(a->port, &desc);
++			a->partner_pd = desc.usb_pd;
+ 			if (IS_ERR(a->partner)) {
+ 				dev_warn_ratelimited(&a->client->dev, "USBC04 partner register failed %ld\n", PTR_ERR(a->partner));
+ 				a->partner = NULL;
+@@ -383,6 +403,277 @@
+ 	return live && live == cached ? live : 0;
+ }
+ 
++/* USBC05: LG MI1 mailbox, conservative 5V sink/DFP docking.
++ * Register addresses and mailbox framing from LG anx7688_pd.c / mi1.h.
++ * Firmware performs USB PD negotiation; AP never enables boost in mode 3.
++ */
++static int anx_pd_send(struct h918_anx *a, u8 type, const u8 *payload, unsigned int len)
++{
++	u8 buf[32] = {}, sum = 0;
++	int i, ret;
++	if (len > 29) return -EINVAL;
++	for (i = 0; i < 25; i++) {
++		ret = i2c_smbus_read_byte_data(a->tcpc, 0x30);
++		if (ret < 0) return ret;
++		if (!ret) break;
++		usleep_range(1000, 2000);
++	}
++	if (ret) return -EBUSY;
++	buf[0] = len + 1;
++	buf[1] = type;
++	if (len) memcpy(buf + 2, payload, len);
++	for (i = 0; i < len + 2; i++) sum += buf[i];
++	buf[len + 2] = -sum;
++	ret = i2c_smbus_write_i2c_block_data(a->tcpc, 0x31, len + 2, buf + 1);
++	if (ret < 0) return ret;
++	ret = i2c_smbus_write_byte_data(a->tcpc, 0x30, buf[0]);
++	if (!ret) {
++		a->pd_tx++;
++		dev_info(&a->client->dev, "USBC05 TX %02x len=%u\n", type, len);
++	}
++	return ret;
++}
++
++static void anx_dp_connected(struct h918_anx *a, bool connected)
++{
++	if (a->dp_connected == connected) return;
++	WRITE_ONCE(a->dp_connected, connected);
++	dev_info(&a->client->dev, "USBC05 DRM HPD %d\n", connected);
++#if IS_REACHABLE(CONFIG_DRM) && IS_ENABLED(CONFIG_OF)
++	if (a->bridge) {
++		struct h918_dp_bridge *dp = container_of(a->bridge, struct h918_dp_bridge, bridge);
++		WRITE_ONCE(dp->connected, connected);
++		drm_bridge_hpd_notify(a->bridge, connected ?
++			connector_status_connected : connector_status_disconnected);
++	}
++#endif
++}
++
++static void anx_dock_reset(struct h918_anx *a)
++{
++	anx_dp_connected(a, false);
++	a->pd_contract = a->dr_requested = a->dp_requested = a->dp_entered = false;
++	a->pd_mv = a->pd_ma = 0;
++	a->dp_hpd = a->dp_state = a->dp_bw = a->dp_lanes = -1;
++	a->pd_response = a->pd_response_type = -1;
++	a->dock_since = 0;
++	a->dock_icl = -1;
++}
++
++static int anx_pd_init(struct h918_anx *a)
++{
++	/* Sink-only PDO, USB communications and data swap flags.
++	 * No source enable is ever performed in dock mode. Sink 5V only.
++	 * Existing PMI8996 charger limit is not increased by this driver.
++	 */
++	static const u8 snk[] = { 0x96, 0x90, 0x01, 0x06 };
++	static const u8 identity[] = { 0x04, 0x10, 0x00, 0xd0, 0, 0, 0, 0, 1, 0, 0, 0 };
++	static const u8 svid[] = { 0, 0, 1, 0xff };
++	int ret;
++	anx_dock_reset(a);
++	/* LG schedules initial capability messages after its ~195ms debounce. */
++	msleep(195);
++	/* Program bounds BEFORE enabling autonomous firmware negotiation.
++	 * OEM units: 100mV and 500mW. 5V, 7.5W, 7.5W minimum requested.
++	 */
++#define PD_DO(x) do { ret = (x); if (ret < 0) return ret; } while (0)
++	PD_DO(anx_write(a, 0x1b, 50));
++	PD_DO(anx_write(a, 0x1c, 15));
++	PD_DO(anx_write(a, 0x1d, 15));
++	PD_DO(anx_write(a, 0x17, 0x82));
++	PD_DO(anx_write(a, 0x3d, 0xfb));
++	PD_DO(anx_pd_send(a, 0x01, snk, sizeof(snk)));
++	PD_DO(anx_pd_send(a, 0x02, identity, sizeof(identity)));
++	PD_DO(anx_pd_send(a, 0x03, svid, sizeof(svid)));
++	PD_DO(anx_mask(a, 0x27, BIT(1)|BIT(2)|BIT(3), BIT(1)|BIT(3)));
++#undef PD_DO
++	dev_info(&a->client->dev, "USBC05 PD initialized: 5V/7.5W ceiling, sink-host only\n");
++	return 0;
++}
++
++static int anx_pd_receive(struct h918_anx *a)
++{
++	u8 buf[32], sum = 0;
++	int ret, i, len;
++	ret = i2c_smbus_read_byte_data(a->tcpc, 0x10);
++	if (ret < 0) return ret;
++	if (ret) {
++		ret = i2c_smbus_write_byte_data(a->tcpc, 0x10, ret);
++		if (ret < 0) return ret;
++	}
++	ret = i2c_smbus_read_i2c_block_data(a->tcpc, 0x51, sizeof(buf), buf);
++	if (ret != (int)sizeof(buf)) return ret < 0 ? ret : -EIO;
++	len = buf[0];
++	if (!len) return 0;
++	/* Consume one mailbox frame. Never index beyond 32 bytes. */
++	ret = i2c_smbus_write_byte_data(a->tcpc, 0x51, 0);
++	if (ret < 0) return ret;
++	if (len > 30) return -EBADMSG;
++	for (i = 0; i < len + 2; i++) sum += buf[i];
++	if (sum) return -EBADMSG;
++	a->pd_rx++;
++	dev_info(&a->client->dev, "USBC05 RX %02x len=%d payload=%*ph\n", buf[1], len - 1, len - 1, buf + 2);
++	switch (buf[1]) {
++	case 0xf0:
++		if (len < 3) return -EBADMSG;
++		a->pd_response_type = buf[2]; a->pd_response = buf[3];
++		break;
++	case 0x19:
++		if (a->sbu) gpiod_set_value_cansleep(a->sbu, 0);
++		a->dp_entered = true;
++		break;
++	case 0x1a:
++		a->dp_entered = false;
++		anx_dp_connected(a, false);
++		break;
++	case 0xf1: case 0xf2: case 0xf3:
++		a->pd_contract = false;
++		a->pd_mv = a->pd_ma = 0;
++		a->dp_entered = false;
++		anx_dp_connected(a, false);
++		break;
++	}
++	return 0;
++}
++
++/* The existing charger driver reports actual charger input detection and
++ * ICL; do not rely on the unavailable VADC or on CC alone. Cached charger
++ * sample can delay activation. No PMIC charger settings are changed here.
++ */
++static bool anx_dock_input(struct h918_anx *a)
++{
++	struct power_supply *psy;
++	union power_supply_propval v;
++	int present, limit;
++	psy = power_supply_get_by_name("h918-usb");
++	if (!psy) return false;
++	present = !power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &v) && v.intval;
++	limit = power_supply_get_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &v) ? -1 : v.intval;
++	power_supply_put(psy);
++	a->dock_icl = limit;
++	return present && limit > 0 && limit <= a->pd_ma * 1000;
++}
++
++static int anx_dock_work(struct h918_anx *a)
++{
++	int ret, mv, pw, orient, v;
++	bool sink = (a->analog & 0x18) == 0x18 && (a->rp & 0xfc) && !(a->intf & BIT(3));
++	/* Mode 3 is structurally separate from every regulator_enable path. */
++	ret = regulator_is_enabled(a->vbus);
++	if (ret != 0 || a->boost) return ret < 0 ? ret : -EPERM;
++	ret = anx_pd_receive(a);
++	if (ret < 0) return ret;
++	if (!sink) {
++		if (a->attached || a->pd_contract) a->fresh_cc = -1;
++		anx_dp_connected(a, false);
++		anx_vconn(a, false);
++		ret = anx_data(a, false);
++		a->pd_contract = false;
++		anx_report(a, 0, 0);
++		/* Do not carry a contract or DP state through detach. */
++		anx_dock_reset(a);
++		return ret;
++	}
++	if (a->irq & BIT(6)) {
++		mv = i2c_smbus_read_byte_data(a->client, 0x1e);
++		pw = i2c_smbus_read_byte_data(a->client, 0x1f);
++		if (mv < 0 || pw < 0) return mv < 0 ? mv : pw;
++		a->pd_mv = mv * 100;
++		a->pd_ma = mv ? pw * 5000 / mv : 0;
++		a->pd_contract = mv == 50 && pw > 0 && pw <= 15;
++		dev_info(&a->client->dev, "USBC05 got power %dmV %dmA valid=%d\n", a->pd_mv, a->pd_ma, a->pd_contract);
++	}
++	orient = anx_cached_orient(a, false);
++	anx_report(a, 1, orient);
++	if (!a->pd_contract || !anx_dock_input(a) || a->dock_blocked) {
++		anx_dp_connected(a, false);
++		anx_vconn(a, false);
++		typec_set_data_role(a->port, TYPEC_DEVICE);
++		typec_set_pwr_opmode(a->port, TYPEC_PWR_MODE_USB);
++		return anx_data(a, false);
++	}
++	/* Power role remains SINK, data role is independent. Firmware owns
++	 * DR_SWAP negotiation, never force host merely because VBUS is present.
++	 */
++	if (!a->dock_since) a->dock_since = jiffies;
++	typec_set_pwr_opmode(a->port, TYPEC_PWR_MODE_PD);
++	if (!(a->intf & BIT(5))) {
++		anx_dp_connected(a, false);
++		ret = anx_data(a, false);
++		if (ret) return ret;
++		typec_set_data_role(a->port, TYPEC_DEVICE);
++		if (!a->dr_requested && time_after_eq(jiffies, a->dock_since + msecs_to_jiffies(250))) {
++			ret = anx_pd_send(a, 0x11, NULL, 0);
++			if (ret == -EBUSY) return 0;
++			if (ret) return ret;
++			a->dr_requested = true;
++		}
++		return 0;
++	}
++	anx_vconn(a, a->vconn_allowed && !!(a->intf & BIT(2)));
++	ret = anx_data(a, true);
++	if (ret) return ret;
++	typec_set_data_role(a->port, TYPEC_HOST);
++	typec_set_pwr_role(a->port, TYPEC_SINK);
++	/* Firmware DP enter/exit events drive the bridge. The explicit enter
++	 * request is opt-in, because stock LG usually lets firmware discover DP.
++	 */
++	if (a->dp_manual && !a->dp_entered && !a->dp_requested) {
++		ret = anx_pd_send(a, 0x19, NULL, 0);
++		if (ret == -EBUSY) return 0;
++		if (ret) return ret;
++		a->dp_requested = true;
++	}
++	v = i2c_smbus_read_byte_data(a->tcpc, 0x82);
++	if (v < 0) return v;
++	a->dp_hpd = v;
++	v = i2c_smbus_read_byte_data(a->tcpc, 0x87);
++	if (v < 0) return v;
++	if (a->dp_state != v)
++		dev_info(&a->client->dev, "USBC05 DP state=%d HPD=%02x entered=%d\n", v, a->dp_hpd, a->dp_entered);
++	a->dp_state = v;
++	a->dp_bw = i2c_smbus_read_byte_data(a->tcpc, 0x85);
++	a->dp_lanes = i2c_smbus_read_byte_data(a->tcpc, 0x86);
++	/* Firmware exposes upstream EDID via HDMI DDC after state 3. No
++	 * synthetic EDID, no AP-side training or register-table guesses.
++	 */
++	anx_dp_connected(a, a->dp_entered && a->dp_state >= 3 && a->dp_state <= 7);
++	return 0;
++}
++
++
++#if IS_REACHABLE(CONFIG_DRM) && IS_ENABLED(CONFIG_OF)
++static enum drm_connector_status anx_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
++{
++	struct h918_dp_bridge *dp = container_of(bridge, struct h918_dp_bridge, bridge);
++	return READ_ONCE(dp->connected) ? connector_status_connected : connector_status_disconnected;
++}
++static const struct drm_bridge_funcs anx_bridge_funcs = {
++	.detect = anx_bridge_detect,
++};
++static int anx_bridge_register(struct h918_anx *a)
++{
++	struct device *dev = &a->client->dev;
++	struct h918_dp_bridge *dp;
++	int ret;
++	if (!of_property_read_bool(dev->of_node, "lge,dp-bridge")) return 0;
++	dp = devm_drm_bridge_alloc(dev, struct h918_dp_bridge, bridge, &anx_bridge_funcs);
++	if (IS_ERR(dp)) return PTR_ERR(dp);
++	dp->bridge.of_node = dev->of_node;
++	dp->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_HPD;
++	dp->bridge.type = DRM_MODE_CONNECTOR_DisplayPort;
++	ret = devm_drm_bridge_add(dev, &dp->bridge);
++	if (ret) return ret;
++	a->bridge = &dp->bridge;
++	return 0;
++}
++#else
++static int anx_bridge_register(struct h918_anx *a)
++{
++	return of_property_read_bool(a->client->dev.of_node, "lge,dp-bridge") ? -EOPNOTSUPP : 0;
++}
++#endif
++
+ static void anx_work(struct work_struct *work)
+ {
+ 	struct h918_anx *a = container_of(to_delayed_work(work), struct h918_anx, work);
+@@ -390,9 +681,25 @@
+ 	bool rp1, rp2, source;
+ 	mutex_lock(&a->lock);
+ 	if (!a->mode || a->stopping) goto out;
++	if (a->mode == 3 && a->dock_blocked) goto again;
+ 	ret = anx_sample(a);
+ 	if (ret < 0) goto fail;
+ 	cdet = ret;
++	if (a->mode == 3) {
++		if (!a->dock_blocked) {
++			ret = anx_dock_work(a);
++			if (ret < 0) {
++				a->dock_blocked = true;
++				a->fault = true;
++				a->errors++;
++				anx_dp_connected(a, false);
++				anx_unpower(a);
++				anx_report(a, 0, 0);
++				dev_err(&a->client->dev, "USBC05 dock fault %d; stop/start required\n", ret);
++			}
++		}
++		goto again;
++	}
+ 	rp1 = !!(a->rp & 0xe0);
+ 	rp2 = !!(a->rp & 0x1c);
+ 	source = cdet && (a->intf & 0x28) == 0x28 && !(a->analog & BIT(3));
+@@ -517,6 +824,10 @@
+ 	}
+ 	goto again;
+ fail:
++	if (a->mode == 3) {
++		a->dock_blocked = true;
++		anx_dp_connected(a, false);
++	}
+ 	a->errors++;
+ 	a->fault = true;
+ 	a->source_failed = true;
+@@ -525,7 +836,7 @@
+ 	anx_report(a, 0, 0);
+ again:
+ 	if (a->mode && !a->stopping)
+-		mod_delayed_work(system_wq, &a->work, msecs_to_jiffies(a->boost ? 30 : 20));
++		mod_delayed_work(system_percpu_wq, &a->work, msecs_to_jiffies(a->boost ? 30 : 20));
+ out:
+ 	mutex_unlock(&a->lock);
+ }
+@@ -534,7 +845,7 @@
+ {
+ 	struct h918_anx *a = data;
+ 	if (READ_ONCE(a->mode) && !READ_ONCE(a->stopping))
+-		mod_delayed_work(system_wq, &a->work, 0);
++		mod_delayed_work(system_percpu_wq, &a->work, 0);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -549,6 +860,7 @@
+ 	synchronize_irq(a->alert_irq);
+ 	cancel_delayed_work_sync(&a->work);
+ 	mutex_lock(&a->lock);
++	anx_dock_reset(a);
+ 	ret = anx_unpower(a);
+ 	anx_report(a, 0, 0);
+ 	err = anx_off(a);
+@@ -576,15 +888,21 @@
+ 	int mode, ret;
+ 	ret = kstrtoint(buf, 0, &mode);
+ 	if (ret) return ret;
+-	if (mode < 0 || mode > 2) return -EINVAL;
++	if (mode < 0 || mode > 3) return -EINVAL;
+ 	if (!mode) { ret = anx_stop(a); return ret ?: count; }
+ 	mutex_lock(&a->control);
+ 	mutex_lock(&a->lock);
+ 	if (a->mode) { ret = -EBUSY; goto out; }
+ 	if (a->boost) { ret = -EBUSY; goto out; }
+ 	if (mode == 2 && a->policy == 1) { ret = -EPERM; goto out; }
++	if (mode == 3 && (a->policy != 0 || !a->tcpc)) { ret = -EINVAL; goto out; }
+ 	ret = anx_init(a);
+ 	if (ret) { anx_off(a); goto out; }
++	a->dock_blocked = false;
++	if (mode == 3) {
++		ret = anx_pd_init(a);
++		if (ret) { anx_off(a); goto out; }
++	}
+ 	a->stopping = false;
+ 	a->fault = false;
+ 	a->candidate = a->stable = a->lost_rd = a->candidate_orient = 0;
+@@ -594,7 +912,7 @@
+ 	a->source_failed = false;
+ 	a->detach_pending = false;
+ 	a->mode = mode;
+-	mod_delayed_work(system_wq, &a->work, 0);
++	mod_delayed_work(system_percpu_wq, &a->work, 0);
+ out:
+ 	mutex_unlock(&a->lock);
+ 	mutex_unlock(&a->control);
+@@ -722,6 +1040,24 @@
+ 	return ret ?: count;
+ }
+ static DEVICE_ATTR_RW(irq_unmask);
++
++static ssize_t dp_manual_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	return sysfs_emit(buf, "%u\n", READ_ONCE(a->dp_manual));
++}
++static ssize_t dp_manual_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	bool v;
++	int ret = kstrtobool(buf, &v);
++	if (ret) return ret;
++	mutex_lock(&a->lock);
++	a->dp_manual = v;
++	mutex_unlock(&a->lock);
++	return count;
++}
++static DEVICE_ATTR_RW(dp_manual);
+ 
+ static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+@@ -738,11 +1074,16 @@
+ 	n += sysfs_emit_at(buf, n, "source_attempted=%d source_failed=%d source_attempts=%u detach_pending=%d source_debounce_ms=%u vbus_delay=%d irq_unmask=%d\n",
+ 			   a->source_attempted, a->source_failed, a->source_attempts, a->detach_pending,
+ 			   a->source_debounce_ms, a->vbus_delay, a->irq_unmask);
++	n += sysfs_emit_at(buf, n, "dock_contract=%d pd_mv=%d pd_ma=%d dock_icl_uA=%d dr_requested=%d dock_blocked=%d pd_tx=%u pd_rx=%u response=%02x/%02x\n",
++		a->pd_contract, a->pd_mv, a->pd_ma, a->dock_icl, a->dr_requested, a->dock_blocked, a->pd_tx, a->pd_rx,
++		a->pd_response_type, a->pd_response);
++	n += sysfs_emit_at(buf, n, "dp_manual=%d dp_requested=%d dp_entered=%d dp_connected=%d dp_hpd=%02x dp_state=%d dp_bw=%02x dp_lanes=%d\n",
++		a->dp_manual, a->dp_requested, a->dp_entered, a->dp_connected, a->dp_hpd, a->dp_state, a->dp_bw, a->dp_lanes);
+ 	mutex_unlock(&a->lock);
+ 	return n;
+ }
+ static DEVICE_ATTR_RO(status);
+-static struct attribute *anx_attrs[] = { &dev_attr_run.attr, &dev_attr_status.attr, &dev_attr_vconn_enable.attr, &dev_attr_policy.attr, &dev_attr_rearm_on_detach.attr, &dev_attr_vbus_delay.attr, &dev_attr_source_debounce_ms.attr, &dev_attr_irq_unmask.attr, NULL };
++static struct attribute *anx_attrs[] = { &dev_attr_run.attr, &dev_attr_status.attr, &dev_attr_vconn_enable.attr, &dev_attr_policy.attr, &dev_attr_rearm_on_detach.attr, &dev_attr_vbus_delay.attr, &dev_attr_source_debounce_ms.attr, &dev_attr_irq_unmask.attr, &dev_attr_dp_manual.attr, NULL };
+ ATTRIBUTE_GROUPS(anx);
+ 
+ static void anx_unregister_port(void *data)
+@@ -755,13 +1096,23 @@
+ 	struct h918_anx *a;
+ 	static const struct typec_capability cap = {
+ 		.type = TYPEC_PORT_DRP, .data = TYPEC_PORT_DRD, .revision = USB_TYPEC_REV_1_2,
+-		.prefer_role = TYPEC_SINK, .orientation_aware = 1,
++		.prefer_role = TYPEC_SINK, .orientation_aware = 1, .pd_revision = 0x0200,
+ 	};
+ 	int ret, irq;
+ 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA)) return -EOPNOTSUPP;
+ 	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
+ 	if (!a) return -ENOMEM;
+ 	a->client = client;
++	/* Secondary address is the firmware mailbox, not a second controller. */
++	a->tcpc = devm_i2c_new_dummy_device(dev, client->adapter, 0x2c);
++	if (IS_ERR(a->tcpc)) {
++		dev_warn(dev, "USBC05 mailbox unavailable: %ld; basic USB modes retained\n", PTR_ERR(a->tcpc));
++		a->tcpc = NULL;
++	}
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_I2C_BLOCK)) {
++		dev_warn(dev, "USBC05 adapter has no SMBus I2C block transfers; dock disabled\n");
++		a->tcpc = NULL;
++	}
+ 	a->rearm_on_detach = true;
+ 	a->fresh_cc = -1;
+ 	a->source_debounce_ms = 40;
+@@ -780,6 +1131,8 @@
+ 	GET_G(enable, "enable", GPIOD_OUT_LOW); GET_G(reset, "reset", GPIOD_OUT_HIGH);
+ 	GET_G(cdet, "cable-detect", GPIOD_IN); GET_G(alert, "alert", GPIOD_IN);
+ 	GET_G(vconn, "vconn", GPIOD_OUT_LOW);
++	a->sbu = devm_gpiod_get_optional(dev, "sbu", GPIOD_OUT_LOW);
++	if (IS_ERR(a->sbu)) return PTR_ERR(a->sbu);
+ #undef GET_G
+ 	a->port = typec_register_port(dev, &cap);
+ 	if (IS_ERR(a->port)) return PTR_ERR(a->port);
+@@ -802,7 +1155,9 @@
+ 	a->alert_irq = irq;
+ 	ret = devm_request_threaded_irq(dev, irq, NULL, anx_irq, IRQF_ONESHOT | IRQF_TRIGGER_FALLING, "h918-anx-alert", a);
+ 	if (ret) return ret;
+-	dev_info(dev, "USBC04C registered Type-C/extcon; policy=0 default FW; run=0 fallback, 1 observe, 2 auto source\n");
++	ret = anx_bridge_register(a);
++	if (ret) return ret;
++	dev_info(dev, "USBC05 registered; run=0 fallback, 1 observe, 2 OTG, 3 PD sink-host/DP\n");
+ 	return 0;
+ }
+ static void h918_anx_remove(struct i2c_client *client) { anx_stop(i2c_get_clientdata(client)); }
+@@ -816,5 +1171,5 @@
+ 	.probe = h918_anx_probe, .remove = h918_anx_remove, .shutdown = h918_anx_shutdown,
+ };
+ module_i2c_driver(anx_driver);
+-MODULE_DESCRIPTION("LG H918 ANX7688 basic Type-C and DWC3 extcon driver");
++MODULE_DESCRIPTION("LG H918 ANX7688 USB-C, PD dock and DP bridge driver");
+ MODULE_LICENSE("GPL");
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -440,8 +440,19 @@
+ };
+ &mdss_dsi1 { status = "disabled"; };
+ &mdss_dsi1_phy { status = "disabled"; };
+-&mdss_hdmi { status = "disabled"; };
+-&mdss_hdmi_phy { status = "disabled"; };
++&mdss_hdmi {
++	status = "okay";
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&h918_hdmi_ddc_active>;
++	pinctrl-1 = <&h918_hdmi_ddc_sleep>;
++	core-vdda-supply = <&vreg_l12a_1p8>;
++	core-vcc-supply = <&vreg_s4a_1p8>;
++};
++&mdss_hdmi_phy {
++	status = "okay";
++	vddio-supply = <&vreg_l12a_1p8>;
++	vcca-supply = <&vreg_l28a_0p925>;
++};
+ &gpu { status = "disabled"; };
+ /* H918-UFS3B: retain the established display/USB baseline. */
+ 
+@@ -1104,6 +1115,7 @@
+ 		compatible = "lge,h918-anx7688-diagnostic";
+ 		vbus-supply = <&h918_otg_vbus>;
+ 		vconn-gpios = <&pm8994_gpios 1 GPIO_ACTIVE_HIGH>;
++		sbu-gpios = <&pm8994_gpios 3 GPIO_ACTIVE_HIGH>;
+ 		reg = <0x28>;
+ 		avdd10-supply = <&h918_anx_avdd10>;
+ 		avdd33-supply = <&h918_anx_avdd33>;
+@@ -1131,3 +1143,39 @@
+ 		regulator-max-microvolt = <5000000>;
+ 	};
+ };
++
++/* USBC05: MSM8996 HDMI -> ANX7688 firmware-managed DP Alt Mode.
++ * LG Elsa DDC pins 32/33; rail assignments follow DB820c MSM8996 peer.
++ */
++&tlmm {
++	h918_hdmi_ddc_active: h918-hdmi-ddc-active-state {
++		pins = "gpio32", "gpio33";
++		function = "hdmi_ddc";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++	h918_hdmi_ddc_sleep: h918-hdmi-ddc-sleep-state {
++		pins = "gpio32", "gpio33";
++		function = "hdmi_ddc";
++		drive-strength = <2>;
++		bias-disable;
++	};
++};
++&h918_anx {
++	lge,dp-bridge;
++	port {
++		h918_anx_hdmi_in: endpoint {
++			remote-endpoint = <&h918_hdmi_out>;
++		};
++	};
++};
++&mdss_hdmi {
++	ports {
++		port@1 {
++			reg = <1>;
++			h918_hdmi_out: endpoint {
++				remote-endpoint = <&h918_anx_hdmi_in>;
++			};
++		};
++	};
++};

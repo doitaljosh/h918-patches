@@ -1,0 +1,164 @@
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index afc2c0f..c8db9cd 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1509,6 +1509,27 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
+ 	return 0;
+ }
+ 
++/* PANEL03: Observe command DMA without changing its trigger or timing. */
++static void h918_panel03_dump(struct msm_dsi_host *host, const char *stage)
++{
++	if (!of_machine_is_compatible("lg,h918"))
++		return;
++
++	dev_info(&host->pdev->dev,
++		 "PANEL03: %s ctrl=%#x intr=%#x status=%#x fifo=%#x dma_ctrl=%#x trig=%#x base=%#x len=%#x ack=%#x timeout=%#x phyerr=%#x\n",
++		 stage, dsi_read(host, REG_DSI_CTRL),
++		 dsi_read(host, REG_DSI_INTR_CTRL),
++		 dsi_read(host, REG_DSI_STATUS0),
++		 dsi_read(host, REG_DSI_FIFO_STATUS),
++		 dsi_read(host, REG_DSI_CMD_DMA_CTRL),
++		 dsi_read(host, REG_DSI_TRIG_CTRL),
++		 dsi_read(host, REG_DSI_DMA_BASE),
++		 dsi_read(host, REG_DSI_DMA_LEN),
++		 dsi_read(host, REG_DSI_ACK_ERR_STATUS),
++		 dsi_read(host, REG_DSI_TIMEOUT_STATUS),
++		 dsi_read(host, REG_DSI_DLN0_PHY_ERR));
++}
++
+ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ {
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+@@ -1526,16 +1547,21 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ 
+ 	dsi_wait4video_eng_busy(msm_host);
+ 
++	h918_panel03_dump(msm_host, "before-trigger");
+ 	triggered = msm_dsi_manager_cmd_xfer_trigger(
+ 						msm_host->id, dma_base, len);
+ 	if (triggered) {
+ 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
+ 					msecs_to_jiffies(200));
+ 		DBG("ret=%d", ret);
+-		if (ret == 0)
++		if (ret == 0) {
++			h918_panel03_dump(msm_host, "dma-timeout");
+ 			ret = -ETIMEDOUT;
+-		else
++		}
++		else {
++			h918_panel03_dump(msm_host, "dma-complete");
+ 			ret = len;
++		}
+ 	} else {
+ 		ret = len;
+ 	}
+@@ -1622,6 +1648,10 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+ 		return -EINVAL;
+ 	}
+ 
++	if (of_machine_is_compatible("lg,h918"))
++		dev_info(&msm_host->pdev->dev,
++			 "PANEL03: tx type=%#x first=%#x flags=%#x len=%d\n",
++			 msg->type, *(const u8 *)msg->tx_buf, msg->flags, len);
+ 	ret = dsi_cmd_dma_tx(msm_host, len);
+ 	if (ret < 0) {
+ 		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",
+@@ -1793,6 +1823,12 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
+ 
+ 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
+ 
++	if ((isr & (DSI_IRQ_CMD_DMA_DONE | DSI_IRQ_ERROR)) &&
++	    of_machine_is_compatible("lg,h918"))
++		dev_info_ratelimited(&msm_host->pdev->dev,
++			 "PANEL03: irq=%#x dma_done=%d error=%d\n", isr,
++			 !!(isr & DSI_IRQ_CMD_DMA_DONE), !!(isr & DSI_IRQ_ERROR));
++
+ 	if (isr & DSI_IRQ_ERROR)
+ 		dsi_error(msm_host);
+ 
+@@ -2263,6 +2299,7 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
++	int ret;
+ 
+ 	/* TODO: make sure dsi_cmd_mdp is idle.
+ 	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
+@@ -2274,9 +2311,21 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 	 * mdss interrupt is generated in mdp core clock domain
+ 	 * mdp clock need to be enabled to receive dsi interrupt
+ 	 */
+-	pm_runtime_get_sync(&msm_host->pdev->dev);
+-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+-	cfg_hnd->ops->link_clk_enable(msm_host);
++	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
++	if (ret < 0) {
++		dev_err(&msm_host->pdev->dev, "PANEL03: xfer runtime resume failed: %d\n", ret);
++		return ret;
++	}
++	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
++	if (ret) {
++		dev_err(&msm_host->pdev->dev, "PANEL03: xfer clock rate failed: %d\n", ret);
++		goto put_pm;
++	}
++	ret = cfg_hnd->ops->link_clk_enable(msm_host);
++	if (ret) {
++		dev_err(&msm_host->pdev->dev, "PANEL03: xfer clock enable failed: %d\n", ret);
++		goto put_pm;
++	}
+ 
+ 	/* TODO: vote for bus bandwidth */
+ 
+@@ -2290,7 +2339,12 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 		DSI_CTRL_ENABLE);
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
+ 
++	h918_panel03_dump(msm_host, "xfer-prepared");
+ 	return 0;
++
++put_pm:
++	pm_runtime_put(&msm_host->pdev->dev);
++	return ret;
+ }
+ 
+ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
+diff --git a/drivers/gpu/drm/panel/panel-lg-sw49407.c b/drivers/gpu/drm/panel/panel-lg-sw49407.c
+index 3a7b934..36e0d49 100644
+--- a/drivers/gpu/drm/panel/panel-lg-sw49407.c
++++ b/drivers/gpu/drm/panel/panel-lg-sw49407.c
+@@ -28,6 +28,7 @@ struct sw49407 {
+     bool prepared;
+     bool enabled;
+     bool preserve;
++    bool panel03_tested;
+     bool lab_on, ibb_on;
+     /* Preserve bias rails until a verified PMI8994 provider exists. */
+ };
+@@ -160,6 +161,10 @@ static void sw49407_power_off(struct sw49407 *p)
+     gpiod_set_value_cansleep(p->vddio, 0);
+ }
+ 
++static bool panel03_probe = true;
++module_param(panel03_probe, bool, 0644);
++MODULE_PARM_DESC(panel03_probe, "One read-only DCS power mode test during retained-power prepare");
++
+ static int sw49407_prepare(struct drm_panel *panel)
+ {
+     struct sw49407 *p = to_sw49407(panel);
+@@ -169,6 +174,14 @@ static int sw49407_prepare(struct drm_panel *panel)
+     if (p->prepared)
+         return 0;
+     if (p->preserve) {
++        if (panel03_probe && !p->panel03_tested) {
++            u8 mode = 0;
++
++            p->panel03_tested = true;
++            ret = mipi_dsi_dcs_get_power_mode(p->dsi, &mode);
++            dev_info(&p->dsi->dev,
++                     "PANEL03: DCS power mode ret=%d raw=%#x\n", ret, mode);
++        }
+         dev_info(&p->dsi->dev, "PANEL02: prepare; panel awake, bias retained\n");
+         p->prepared = true;
+         return 0;

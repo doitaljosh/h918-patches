@@ -1,0 +1,88 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -109,3 +109,84 @@
+ 	reset-gpios = <&tlmm 74 GPIO_ACTIVE_HIGH>;
+ 	status = "okay";
+ };
++
++/*
++ * Stage 1B: LG H918 stock boot-loader memory exclusions.
++ *
++ * Source: H918 stock Android DTB #18 (board-id 0xc08), cross-checked against
++ * the rooted live DTB. The modem/peripheral region boundaries in stock LG
++ * differ from the generic msm8996.dtsi memory map.
++ *
++ * Don't enable rproc or test boot based on this mapping alone. The individual
++ * ADSP/SLPI/GPU/Venus/MBA subdivision is still PROVISIONAL; the LG DTB only
++ * exposes one larger peripheral group. Preserve stock boot/recovery images.
++ *
++ * Keep 0x85800000..0x88000000 secure (hypervisor, XBL, SMEM, TZ).
++ * The generic TZ node extends to 0x88800000, 8 MiB too far for LG's layout.
++ */
++&tz_mem {
++	reg = <0x0 0x86200000 0x0 0x1e00000>;
++};
++
++/* Recreate these with correct unit addresses and stable phandle labels. */
++&{/reserved-memory} {
++	/delete-node/ mpss@88800000;
++	/delete-node/ adsp@8ea00000;
++	/delete-node/ slpi@90500000;
++	/delete-node/ gpu@90f00000;
++	/delete-node/ venus@91000000;
++	/delete-node/ mba@91500000;
++
++	mpss_mem: mpss@88000000 {
++		reg = <0x0 0x88000000 0x0 0x6900000>;
++		no-map;
++	};
++
++	adsp_mem: adsp@8e900000 {
++		reg = <0x0 0x8e900000 0x0 0x1b00000>;
++		no-map;
++	};
++
++	slpi_mem: slpi@90400000 {
++		reg = <0x0 0x90400000 0x0 0xa00000>;
++		no-map;
++	};
++
++	gpu_mem: gpu@90e00000 {
++		compatible = "shared-dma-pool";
++		reg = <0x0 0x90e00000 0x0 0x100000>;
++		no-map;
++	};
++
++	venus_mem: venus@90f00000 {
++		reg = <0x0 0x90f00000 0x0 0x500000>;
++		no-map;
++	};
++
++	mba_mem: mba@91400000 {
++		reg = <0x0 0x91400000 0x0 0x200000>;
++		no-map;
++	};
++
++	/* LG keeps the original panel and HDMI splash buffers reserved. */
++	lg_panel_splash: framebuffer@84201000 {
++		reg = <0x0 0x84201000 0x0 0x15ff000>;
++		no-map;
++	};
++
++	lg_hdmi_splash: framebuffer@b1c00000 {
++		reg = <0x0 0xb1c00000 0x0 0x23ff000>;
++		no-map;
++	};
++
++	/* Protect Android's ramoops and crash-framebuffer storage. */
++	lg_ramoops: memory@c0000000 {
++		reg = <0x0 0xc0000000 0x0 0x100000>;
++		no-map;
++	};
++
++	lg_crash_fb: framebuffer@c0100000 {
++		reg = <0x0 0xc0100000 0x0 0xc00000>;
++		no-map;
++	};
++};

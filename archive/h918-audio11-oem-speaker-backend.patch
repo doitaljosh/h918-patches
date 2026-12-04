@@ -1,0 +1,239 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index 3fc98a1..5b821b4 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -879,6 +879,20 @@
+ 		};
+ 	};
+ 
++	/* Match the original LG SLIM_0_RX -> tasha_mix_rx1 backend. */
++	speaker-dai-link {
++		link-name = "H918 Speaker Playback";
++		cpu {
++			sound-dai = <&q6afedai SLIMBUS_0_RX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&h918_wcd9335 AIF_MIX1_PB>;
++		};
++	};
++
+ 	slimcap-dai-link {
+ 		link-name = "SLIM Capture";
+ 		cpu {
+diff --git a/include/dt-bindings/sound/qcom,wcd9335.h b/include/dt-bindings/sound/qcom,wcd9335.h
+index 4fc68ae..8bcdef8 100644
+--- a/include/dt-bindings/sound/qcom,wcd9335.h
++++ b/include/dt-bindings/sound/qcom,wcd9335.h
+@@ -10,5 +10,6 @@
+ #define AIF3_PB                 4
+ #define AIF3_CAP                5
+ #define AIF4_PB                 6
++#define AIF_MIX1_PB             7
+ 
+ #endif
+diff --git a/sound/soc/codecs/wcd9335.c b/sound/soc/codecs/wcd9335.c
+index 5a47d02..31f15bd 100644
+--- a/sound/soc/codecs/wcd9335.c
++++ b/sound/soc/codecs/wcd9335.c
+@@ -162,7 +162,7 @@
+ 	{"AMIC MUX" #id, "ADC5", "ADC5"},		\
+ 	{"AMIC MUX" #id, "ADC6", "ADC6"}
+ 
+-#define NUM_CODEC_DAIS          7
++#define NUM_CODEC_DAIS          8
+ 
+ enum {
+ 	WCD9335_RX0 = 0,
+@@ -567,6 +567,7 @@ static const char * const rx_hph_mode_mux_text[] = {
+ 
+ static const char *const slim_rx_mux_text[] = {
+ 	"ZERO", "AIF1_PB", "AIF2_PB", "AIF3_PB", "AIF4_PB",
++	"AIF_MIX1_PB",
+ };
+ 
+ static const char * const adc_mux_text[] = {
+@@ -1321,6 +1322,10 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
+ 		list_add_tail(&wcd->rx_chs[port_id].list,
+ 			      &wcd->dai[AIF4_PB].slim_ch_list);
+ 		break;
++	case 5:
++		list_add_tail(&wcd->rx_chs[port_id].list,
++			      &wcd->dai[AIF_MIX1_PB].slim_ch_list);
++		break;
+ 	default:
+ 		dev_err(wcd->dev, "Unknown AIF %d\n", wcd->rx_port_value[port_id]);
+ 		goto err;
+@@ -1793,6 +1798,11 @@ static int wcd9335_slim_set_hw_params(struct wcd9335_codec *wcd,
+ 	}
+ 
+ 	dai_data->sruntime = slim_stream_allocate(wcd->slim, "WCD9335-SLIM");
++	if (IS_ERR(dai_data->sruntime)) {
++		ret = PTR_ERR(dai_data->sruntime);
++		dai_data->sruntime = NULL;
++		goto err;
++	}
+ 
+ 	return 0;
+ 
+@@ -1962,7 +1972,14 @@ static int wcd9335_hw_params(struct snd_pcm_substream *substream,
+ 	}
+ 
+ 	wcd->dai[dai->id].sconfig.rate = params_rate(params);
+-	wcd9335_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
++	ret = wcd9335_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
++	if (ret)
++		return ret;
++	if (dai->id == AIF_MIX1_PB)
++		dev_info(wcd->dev, "Tasha MIX1: %u Hz, %u bits, %u ports, mask %#lx\n",
++			 params_rate(params), params_width(params),
++			 wcd->dai[dai->id].sconfig.ch_count,
++			 wcd->dai[dai->id].sconfig.port_mask);
+ 
+ 	return 0;
+ }
+@@ -1973,6 +1990,7 @@ static int wcd9335_trigger(struct snd_pcm_substream *substream, int cmd,
+ 	struct wcd_slim_codec_dai_data *dai_data;
+ 	struct wcd9335_codec *wcd;
+ 	struct slim_stream_config *cfg;
++	int ret;
+ 
+ 	wcd = snd_soc_component_get_drvdata(dai->component);
+ 
+@@ -1983,8 +2001,23 @@ static int wcd9335_trigger(struct snd_pcm_substream *substream, int cmd,
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		cfg = &dai_data->sconfig;
+-		slim_stream_prepare(dai_data->sruntime, cfg);
+-		slim_stream_enable(dai_data->sruntime);
++		if (dai->id == AIF_MIX1_PB) {
++			ret = slim_stream_prepare(dai_data->sruntime, cfg);
++			if (ret) {
++				dev_err(wcd->dev, "Tasha MIX1 prepare failed: %d\n", ret);
++				return ret;
++			}
++			ret = slim_stream_enable(dai_data->sruntime);
++			if (ret) {
++				dev_err(wcd->dev, "Tasha MIX1 enable failed: %d\n", ret);
++				slim_stream_unprepare(dai_data->sruntime);
++				return ret;
++			}
++			dev_info(wcd->dev, "Tasha MIX1 SLIM stream enabled\n");
++		} else {
++			slim_stream_prepare(dai_data->sruntime, cfg);
++			slim_stream_enable(dai_data->sruntime);
++		}
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+@@ -2046,6 +2079,7 @@ static int wcd9335_get_channel_map(const struct snd_soc_dai *dai,
+ 	case AIF2_PB:
+ 	case AIF3_PB:
+ 	case AIF4_PB:
++	case AIF_MIX1_PB:
+ 		if (!rx_slot || !rx_num) {
+ 			dev_err(wcd->dev, "Invalid rx_slot %p or rx_num %p\n",
+ 				rx_slot, rx_num);
+@@ -2188,6 +2222,20 @@ static struct snd_soc_dai_driver wcd9335_slim_dais[] = {
+ 		},
+ 		.ops = &wcd9335_dai_ops,
+ 	},
++	[7] = {
++		.name = "wcd9335_mix_rx1",
++		.id = AIF_MIX1_PB,
++		.playback = {
++			.stream_name = "AIF Mix Playback",
++			.rates = WCD9335_RATES_MASK | WCD9335_FRAC_RATES_MASK,
++			.formats = WCD9335_FORMATS_S16_S24_LE,
++			.rate_min = 8000,
++			.rate_max = 192000,
++			.channels_min = 1,
++			.channels_max = 8,
++		},
++		.ops = &wcd9335_dai_ops,
++	},
+ };
+ 
+ static int wcd9335_get_compander(struct snd_kcontrol *kc,
+@@ -2422,6 +2470,15 @@ static const struct snd_soc_dapm_route wcd9335_audio_map[] = {
+ 	{"SLIM RX6 MUX", "AIF4_PB", "AIF4 PB"},
+ 	{"SLIM RX7 MUX", "AIF4_PB", "AIF4 PB"},
+ 
++	{"SLIM RX0 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX1 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX2 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX3 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX4 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX5 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX6 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++	{"SLIM RX7 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
++
+ 	{"SLIM RX0", NULL, "SLIM RX0 MUX"},
+ 	{"SLIM RX1", NULL, "SLIM RX1 MUX"},
+ 	{"SLIM RX2", NULL, "SLIM RX2 MUX"},
+@@ -4481,6 +4538,9 @@ static const struct snd_soc_dapm_widget wcd9335_dapm_widgets[] = {
+ 	SND_SOC_DAPM_AIF_IN_E("AIF4 PB", "AIF4 Playback", 0, SND_SOC_NOPM,
+ 				AIF4_PB, 0, wcd9335_codec_enable_slim,
+ 				SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_AIF_IN_E("AIF MIX1 PB", "AIF Mix Playback", 0, SND_SOC_NOPM,
++				AIF_MIX1_PB, 0, wcd9335_codec_enable_slim,
++				SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+ 	SND_SOC_DAPM_MUX("SLIM RX0 MUX", SND_SOC_NOPM, WCD9335_RX0, 0,
+ 				&slim_rx_mux[WCD9335_RX0]),
+ 	SND_SOC_DAPM_MUX("SLIM RX1 MUX", SND_SOC_NOPM, WCD9335_RX1, 0,
+diff --git a/sound/soc/qcom/apq8096.c b/sound/soc/qcom/apq8096.c
+index 9a7cdf0..e69e500 100644
+--- a/sound/soc/qcom/apq8096.c
++++ b/sound/soc/qcom/apq8096.c
+@@ -6,6 +6,8 @@
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
+ #include "common.h"
+ 
+ #define SLIM_MAX_TX_PORTS 16
+@@ -20,6 +22,20 @@ static int apq8096_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 					SNDRV_PCM_HW_PARAM_CHANNELS);
+ 
++	/* Dedicated H918 speaker BE, matching the working downstream UCM.
++	 * Keep the existing headphone/earpiece and capture links unchanged.
++	 */
++	if (rtd->dai_link->id == SLIMBUS_0_RX &&
++	    !strcmp(rtd->dai_link->name, "H918 Speaker Playback")) {
++		struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++		rate->min = rate->max = 192000;
++		channels->min = channels->max = 1;
++		snd_mask_none(fmt);
++		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
++		return 0;
++	}
++
+ 	rate->min = rate->max = 48000;
+ 	channels->min = channels->max = 2;
+ 
+@@ -45,6 +61,19 @@ static int msm_snd_hw_params(struct snd_pcm_substream *substream,
+ 		return 0;
+ 	}
+ 
++	if (rtd->dai_link->id == SLIMBUS_0_RX &&
++	    !strcmp(rtd->dai_link->name, "H918 Speaker Playback")) {
++		if (rx_ch_cnt != 1 || rx_ch[0] != 144) {
++			dev_err(rtd->card->dev,
++				"H918 speaker requires exactly RX0 on MIX1 (got %u channels)\n",
++				rx_ch_cnt);
++			return -EINVAL;
++		}
++		dev_info(rtd->card->dev,
++			 "H918 speaker BE: %u Hz, %u bits, %u channel, SLIM slot %u\n",
++			 params_rate(params), params_width(params), params_channels(params), rx_ch[0]);
++	}
++
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+ 		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
+ 						  rx_ch_cnt, rx_ch);

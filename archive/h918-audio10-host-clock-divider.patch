@@ -1,0 +1,61 @@
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index d01b2cb..c6818bb 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1212,6 +1212,41 @@ static enum sdw_command_response qcom_swrm_xfer_msg(struct sdw_bus *bus,
+ 	return SDW_CMD_OK;
+ }
+ 
++/*
++ * Tasha/WSA881x SWR 1.1 uses a vendor-specific banked slave host
++ * clock divider, not the later standard SCP_BUSCLOCK_SCALE register.
++ * Downstream swrm_apply_port_config() broadcasts 1 to 0xe0/0xf0
++ * using an ordinary rolling command ID before switching banks.
++ * No unicast readback: these legacy broadcast registers need not be
++ * readable (see the SCP_FRAMECTRL failure during qualification).
++ */
++static int qcom_swrm_tasha_host_clk(struct qcom_swrm_ctrl *ctrl,
++				   unsigned int bank)
++{
++	struct sdw_bus *bus = &ctrl->bus;
++	u16 reg = 0xe0 + 0x10 * bank;
++	u32 val;
++	int ret = -EIO;
++
++	/* Tasha is a single-link controller. Serialize with xfer_msg(). */
++	mutex_lock(&bus->msg_lock);
++	if (!swrm_wait_for_wr_fifo_done(ctrl))
++		goto out;
++	val = swrm_get_packed_reg_val(&ctrl->wcmd_id, 1,
++				      SDW_BROADCAST_DEV_NUM, reg);
++	if (ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_WR_CMD], val))
++		goto out;
++	usleep_range(150, 155);
++	if (!swrm_wait_for_wr_fifo_done(ctrl))
++		goto out;
++	ret = 0;
++	dev_info(ctrl->dev, "Tasha host clock divider bank %u: broadcast reg=%#04x data=1 (FIFO drained)\n",
++		 bank, reg);
++out:
++	mutex_unlock(&bus->msg_lock);
++	return ret;
++}
++
+ static int qcom_swrm_pre_bank_switch(struct sdw_bus *bus)
+ {
+ 	u32 reg = SWRM_MCP_FRAME_CTRL_BANK_ADDR(bus->params.next_bank);
+@@ -1222,6 +1257,14 @@ static int qcom_swrm_pre_bank_switch(struct sdw_bus *bus)
+ 		return -EIO;
+ 
+ 	if (ctrl->tasha) {
++		int ret;
++
++		/* Program both active-stream banks before their frame switches. */
++		if (bus->params.bandwidth) {
++			ret = qcom_swrm_tasha_host_clk(ctrl, bus->params.next_bank);
++			if (ret)
++				return ret;
++		}
+ 		/* OEM: 48x2 at idle, 48x16 during data transfer. */
+ 		u32p_replace_bits(&val, sdw_find_col_index(bus->params.col),
+ 				  SWRM_MCP_FRAME_CTRL_BANK_COL_CTRL_BMSK);

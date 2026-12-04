@@ -1,0 +1,160 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index 37c0dda..7c1b4fd 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -34,12 +34,42 @@
+ /* POWER01: use existing bootloader FG profile and observe SMBCHG only. */
+ &spmi_bus {
+ 	pmic@2 {
++		/* PMI8996 USBIN VADC: OEM channel 0, 1:20 divider. */
++		h918_usbin_vadc: adc@3100 {
++			compatible = "qcom,spmi-vadc";
++			reg = <0x3100>;
++			interrupts = <0x2 0x31 0x0 IRQ_TYPE_EDGE_RISING>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#io-channel-cells = <1>;
++
++			channel@0 {
++				reg = <VADC_USBIN>;
++				qcom,pre-scaling = <1 20>;
++				label = "usbin";
++			};
++			channel@9 {
++				reg = <VADC_REF_625MV>;
++			};
++			channel@a {
++				reg = <VADC_REF_1250MV>;
++			};
++			channel@e {
++				reg = <VADC_GND_REF>;
++			};
++			channel@f {
++				reg = <VADC_VDD_VADC>;
++			};
++		};
++
+ 		h918_power: power-supply@4000 {
+ 			compatible = "lge,h918-pmi8996-power";
+ 			reg = <0x4000>, <0x4100>, <0x4400>,
+ 			      <0x1000>, <0x1200>, <0x1300>, <0x1400>, <0x1600>;
+ 			reg-names = "soc", "batt", "memif", "chgr", "bat-if",
+ 				    "usb", "dc", "misc";
++			io-channels = <&h918_usbin_vadc VADC_USBIN>;
++			io-channel-names = "usbin";
+ 		};
+ 	};
+ };
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 1abf16f..6b0ee08 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1205,7 +1205,7 @@ config MACSMC_POWER
+ 
+ config BATTERY_H918_PMI8996
+ 	tristate "LG H918 PMI8996 battery and charger telemetry"
+-	depends on OF && MFD_SPMI_PMIC
++	depends on OF && MFD_SPMI_PMIC && IIO
+ 	help
+ 	  Expose the retained PMI8996 fuel-gauge profile and SMBCHG status
+ 	  on the LG V20 H918. Does not configure charging or load a profile.
+diff --git a/drivers/power/supply/h918_pmi8996_power.c b/drivers/power/supply/h918_pmi8996_power.c
+index fbece56..9f4eabb 100644
+--- a/drivers/power/supply/h918_pmi8996_power.c
++++ b/drivers/power/supply/h918_pmi8996_power.c
+@@ -5,6 +5,7 @@
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
++#include <linux/iio/consumer.h>
+ #include <linux/math64.h>
+ #include <linux/ktime.h>
+ #include <linux/module.h>
+@@ -41,10 +42,11 @@
+ struct h918_sample {
+ 	int present, usb_present, usb_online, dc_online, status, health, type;
+ 	int uv, ua, temp, capacity, design, learned;
+-	int fcc, fv, icl, aicl, usb_type;
++	int fcc, fv, icl, aicl, usb_type, vbus_uv;
+ 	unsigned int hvdcp, input;
+ 	u64 timestamp;
+ 	bool status_valid, gauge_valid, soc_valid, design_valid, learned_valid, limits_valid;
++	bool vbus_valid;
+ };
+ 
+ struct h918_power {
+@@ -288,6 +290,27 @@ static void h918_limits(struct h918_power *p, struct h918_sample *s)
+ 	s->limits_valid = true;
+ }
+ 
++/* Keep battery telemetry available even if the optional ADC provider is
++ * missing or still probing. IIO voltage is in mV, power_supply uses uV.
++ */
++static void h918_vbus(struct h918_power *p, struct h918_sample *s)
++{
++	struct iio_channel *chan;
++	int ret, uv;
++
++	if (!s->usb_present)
++		return;
++	chan = iio_channel_get(p->dev, "usbin");
++	if (IS_ERR(chan))
++		return;
++	ret = iio_read_channel_processed_scale(chan, &uv, 1000);
++	iio_channel_release(chan);
++	if (!ret && uv >= 0 && uv <= 20000000) {
++		s->vbus_uv = uv;
++		s->vbus_valid = true;
++	}
++}
++
+ static enum power_supply_property h918_bat_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_PROP_CHARGE_TYPE,
+@@ -301,6 +324,7 @@ static enum power_supply_property h918_bat_props[] = {
+ static enum power_supply_property h918_usb_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ };
+ static enum power_supply_property h918_input_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_ONLINE,
+@@ -318,6 +342,13 @@ static int h918_get(struct power_supply *psy, enum power_supply_property prop,
+ 	if (!s.status_valid || ktime_get_boottime_seconds() - s.timestamp > 15)
+ 		return -ENODATA;
+ 	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY) {
++		if (psy->desc->type == POWER_SUPPLY_TYPE_USB &&
++		    prop == POWER_SUPPLY_PROP_VOLTAGE_NOW) {
++			if (!s.vbus_valid)
++				return -ENODATA;
++			v->intval = s.vbus_uv;
++			return 0;
++		}
+ 		if (psy->desc->type == POWER_SUPPLY_TYPE_USB &&
+ 		    (prop == POWER_SUPPLY_PROP_USB_TYPE || prop == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)) {
+ 			if (!s.limits_valid)
+@@ -401,6 +432,15 @@ static void h918_sample(struct h918_power *p)
+ 		ret = s.present ? h918_gauge(p, &s) : 0;
+ 		if (ret)
+ 			dev_warn_ratelimited(p->dev, "POWER01: FG sample failed: %d\n", ret);
++		/* The charger phase may be FAST while system load exceeds input
++		 * power. Report net battery discharge using the validated gauge
++		 * sign; keep the line supply ONLINE and charge phase unchanged.
++		 * A small deadband avoids flipping state around zero current.
++		 */
++		if (s.present && s.gauge_valid && s.ua < -50000 &&
++		    s.status == POWER_SUPPLY_STATUS_CHARGING)
++			s.status = POWER_SUPPLY_STATUS_DISCHARGING;
++		h918_vbus(p, &s);
+ 	}
+ 	s.timestamp = ktime_get_boottime_seconds();
+ 	mutex_lock(&p->lock);
+@@ -497,7 +537,7 @@ static int h918_probe(struct platform_device *pdev)
+ static const struct of_device_id h918_match[] = {
+ 	{ .compatible = "lge,h918-pmi8996-power" }, {}
+ };
+-/* No MODULE_DEVICE_TABLE: load explicitly for first test. */
++MODULE_DEVICE_TABLE(of, h918_match);
+ static struct platform_driver h918_driver = {
+ 	.probe = h918_probe,
+ 	.driver = { .name = "h918-pmi8996-power", .of_match_table = h918_match },

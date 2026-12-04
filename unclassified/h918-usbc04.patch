@@ -1,0 +1,1060 @@
+diff --git a/drivers/usb/misc/h918-anx7688-diag.c b/drivers/usb/misc/h918-anx7688-diag.c
+--- a/drivers/usb/misc/h918-anx7688-diag.c
++++ b/drivers/usb/misc/h918-anx7688-diag.c
+@@ -1,9 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* H918 USBC02: bounded, explicitly triggered ANX7688 communication test.
+- * Register definitions and sequencing: LG vendor anx7688_mi1.h/core.c.
+- * No EEPROM writes, VBUS boost, VCONN, role changes or PD policy.
++/* H918 USBC04: basic Type-C DRP, legacy DWC3 extcon, 5V source.
++ * LG anx7688_core.c/mi1.h hardware reference; no PD contracts or EEPROM writes.
+  */
+ #include <linux/bitops.h>
++#include <linux/extcon-provider.h>
++#include <linux/extcon.h>
++#include <linux/interrupt.h>
++#include <linux/usb/typec.h>
++#include <linux/workqueue.h>
++#include <linux/pm.h>
+ #include <linux/delay.h>
+ #include <linux/string.h>
+ #include <linux/device.h>
+@@ -19,8 +24,20 @@
+ 	struct i2c_client *client;
+ 	struct gpio_desc *enable, *reset, *cdet, *alert;
+ 	struct regulator *avdd10, *avdd33;
+-	struct mutex lock;
++	struct mutex lock, control;
+ 	bool on10, on33;
++	struct regulator *vbus;
++	struct gpio_desc *vconn;
++	struct extcon_dev *extcon;
++	struct typec_port *port;
++	struct typec_partner *partner;
++	struct delayed_work work;
++	int mode, attached, orient, candidate, stable, lost_rd;
++	int cdet_irq, alert_irq;
++	bool boost, host, vconn_allowed, fault, vconn_on;
++	unsigned int events, errors;
++	int intf, cc, analog, rd, rp, irq, ext;
++	bool stopping;
+ };
+ 
+ static int anx_off(struct h918_anx *a)
+@@ -70,315 +87,422 @@
+ 	return 0;
+ }
+ 
+-static ssize_t qualify_store(struct device *dev, struct device_attribute *attr,
+-			     const char *buf, size_t count)
+-{
+-	struct h918_anx *a = dev_get_drvdata(dev);
+-	struct i2c_client *c = a->client;
+-	int ret, err, i, b1, b9, hi, lo, vid, pid, rev, fw;
+-	bool ready = false;
+-	static const u8 regs[] = { 0x12, 0x15, 0x16, 0x1a, 0x27, 0x29, 0x2a, 0x40, 0x47, 0x48 };
+-
+-	if (!sysfs_streq(buf, "1"))
+-		return -EINVAL;
+-	mutex_lock(&a->lock);
+-	dev_info(dev, "USBC02 start: cdet=%d alert=%d (raw levels)\n",
+-		 gpiod_get_raw_value_cansleep(a->cdet),
+-		 gpiod_get_raw_value_cansleep(a->alert));
++
++static const unsigned int h918_cables[] = { EXTCON_USB, EXTCON_USB_HOST, EXTCON_NONE };
++
++static int anx_write(struct h918_anx *a, u8 reg, u8 val)
++{
++	int ret = i2c_smbus_write_byte_data(a->client, reg, val);
++	if (ret < 0)
++		dev_err(&a->client->dev, "USBC04 write %02x=%02x failed %d\n", reg, val, ret);
++	return ret;
++}
++static int anx_mask(struct h918_anx *a, u8 reg, u8 mask, u8 val)
++{
++	int ret = i2c_smbus_read_byte_data(a->client, reg);
++	return ret < 0 ? ret : anx_write(a, reg, (ret & ~mask) | (val & mask));
++}
++
++/* Conservative subset of LG init. Keep automatic PD disabled. Source
++ * advertisement is default USB rather than the vendor's initial 1.5A.
++ * Mask received PD messages and power-contract completion in this stage.
++ */
++static int anx_init(struct h918_anx *a)
++{
++	int i, ret, hi, lo, ready;
+ 	ret = anx_on(a);
+-	if (ret)
+-		goto out;
+-	dev_info(dev, "USBC02 rails: AVDD10=%d uV AVDD33=%d uV\n",
+-		 regulator_get_voltage(a->avdd10), regulator_get_voltage(a->avdd33));
++	if (ret) return ret;
+ 	for (i = 0; i < 20; i++) {
+-		b1 = i2c_smbus_read_byte_data(c, 0x12);
+-		b9 = i2c_smbus_read_byte_data(c, 0x1a);
+-		hi = i2c_smbus_read_byte_data(c, 0x15);
+-		lo = i2c_smbus_read_byte_data(c, 0x16);
+-		dev_info(dev, "USBC02 boot[%d] debug1=%d debug9=%d fw_hi=%d fw_lo=%d\n", i, b1, b9, hi, lo);
+-		if (hi >= 0 && lo >= 0 && (hi || lo)) {
+-			fw = (hi << 8) | lo;
+-			if (fw >= 0x0211)
+-				ready = b1 >= 0 && (b1 & 1);
+-			else
+-				ready = b9 >= 0 && (b9 & 3) == 3;
+-			if (ready)
+-				break;
++		ready = i2c_smbus_read_byte_data(a->client, 0x12);
++		hi = i2c_smbus_read_byte_data(a->client, 0x15);
++		lo = i2c_smbus_read_byte_data(a->client, 0x16);
++		if (ready >= 0 && (ready & 1) && hi == 0x20 && lo == 0x8b) break;
++		msleep(50);
++	}
++	if (i == 20) return -ETIMEDOUT;
++	ret = i2c_smbus_read_word_data(a->client, 2);
++	if (ret != 0x7688) return ret < 0 ? ret : -ENODEV;
++#define DO(x) do { ret = (x); if (ret < 0) return ret; } while (0)
++	DO(anx_mask(a, 0x27, BIT(0)|BIT(1)|BIT(2)|BIT(3)|GENMASK(7,6), BIT(3)|GENMASK(7,6)));
++	DO(anx_mask(a, 0x26, 7, 2));
++	DO(anx_mask(a, 0x25, 7, 3));
++	DO(anx_mask(a, 0x24, 15, 15));
++	DO(anx_write(a, 0x3d, 0xff));
++	DO(anx_write(a, 0x3d, 0xfb));
++	DO(anx_write(a, 0x4f, BIT(2)));
++	DO(anx_write(a, 0x23, 0x96));
++	DO(anx_write(a, 0x22, 0x19));
++	DO(anx_write(a, 0x17, 0xc3)); /* unmask only 2,3,4,5 */
++	DO(anx_write(a, 0x28, 0));
++	DO(anx_mask(a, 0x47, 3, 0));
++#undef DO
++	dev_info(&a->client->dev, "USBC04 FW=208b basic Type-C initialized; PD disabled\n");
++	return 0;
++}
++
++/* Both Qualcomm legacy glue and DWC3 subscribe to this one provider.
++ * Keep USB asserted in the fallback peripheral state to preserve the
++ * previous QSCRATCH software VBUS-valid behavior. Physical attach is
++ * represented separately by the Type-C partner, not EXTCON_USB.
++ */
++static int anx_data(struct h918_anx *a, bool host)
++{
++	int ret;
++	if (a->host == host) return 0;
++	if (host) {
++		ret = extcon_set_state_sync(a->extcon, EXTCON_USB, false);
++		if (ret) return ret;
++		ret = extcon_set_state_sync(a->extcon, EXTCON_USB_HOST, true);
++		if (ret) {
++			extcon_set_state_sync(a->extcon, EXTCON_USB, true);
++			return ret;
+ 		}
+-		msleep(50);
+-	}
+-	vid = i2c_smbus_read_word_data(c, 0x00);
+-	pid = i2c_smbus_read_word_data(c, 0x02);
+-	rev = i2c_smbus_read_byte_data(c, 0x04);
+-	hi = i2c_smbus_read_byte_data(c, 0x15);
+-	lo = i2c_smbus_read_byte_data(c, 0x16);
+-	if (vid < 0 || pid < 0 || rev < 0 || hi < 0 || lo < 0) {
+-		dev_err(dev, "USBC02 ID read failed: vid=%d pid=%d rev=%d fw=%d/%d\n", vid, pid, rev, hi, lo);
+-		ret = -EIO;
+-		goto out;
+-	}
+-	dev_info(dev, "USBC02 VID=%04x PID=%04x HWREV=%02x FW=%04x ready=%d\n", vid, pid, rev, (hi << 8) | lo, ready);
+-	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+-		err = i2c_smbus_read_byte_data(c, regs[i]);
+-		if (err < 0)
+-			dev_warn(dev, "USBC02 reg %02x error %d\n", regs[i], err);
+-		else
+-			dev_info(dev, "USBC02 reg %02x = %02x\n", regs[i], err);
+-	}
+-	dev_info(dev, "USBC02 active cdet=%d alert=%d (raw levels)\n",
+-		 gpiod_get_raw_value_cansleep(a->cdet), gpiod_get_raw_value_cansleep(a->alert));
+-	ret = ready ? 0 : -ETIMEDOUT;
+-out:
+-	err = anx_off(a);
+-	if (err) {
+-		dev_err(dev, "USBC02 power-down failed: %d\n", err);
+-		if (!ret)
+-			ret = err;
+-	}
+-	dev_info(dev, "USBC02 complete ret=%d rails-held=%d/%d\n", ret, a->on10, a->on33);
+-	mutex_unlock(&a->lock);
+-	return ret ? ret : count;
+-}
+-static DEVICE_ATTR_WO(qualify);
+-
+-static ssize_t cable_levels_show(struct device *dev, struct device_attribute *attr, char *buf)
+-{
+-	struct h918_anx *a = dev_get_drvdata(dev);
+-	return sysfs_emit(buf, "cdet=%d alert=%d\n", gpiod_get_raw_value_cansleep(a->cdet), gpiod_get_raw_value_cansleep(a->alert));
+-}
+-static DEVICE_ATTR_RO(cable_levels);
+-
+-/* USBC03A: observe firmware-reported CC and requested roles. Optional IRQ acknowledgement only.
+- * IVBUS_STATUS is the firmware's source request, NOT measured VBUS.
+- */
+-static const char *anx_cc_name(unsigned int cc)
+-{
+-	switch (cc) {
+-	case 0: return "open";
+-	case 1: return "Rd";
+-	case 2: return "Ra";
+-	case 4: return "Rp-default";
+-	case 8: return "Rp-1.5A";
+-	case 12: return "Rp-3A";
+-	default: return "unknown";
+-	}
+-}
+-
+-static ssize_t anx_monitor(struct device *dev, const char *buf, size_t count,
+-			   bool acknowledge)
+-{
+-	struct h918_anx *a = dev_get_drvdata(dev);
+-	struct i2c_client *c = a->client;
+-	unsigned int seconds, i, n;
+-	unsigned long deadline;
+-	int ret, err, boot, hi, lo, pid;
+-	int v[9], prev[5] = { -1, -1, -1, -1, -1 };
+-	int prev_candidate = -1, candidate;
+-	bool event;
+-	unsigned int cc1, cc2;
+-	const char *orientation;
+-
+-	ret = kstrtouint(buf, 10, &seconds);
+-	if (ret)
+-		return ret;
+-	if (seconds < 5 || seconds > 90)
+-		return -ERANGE;
+-	if (!mutex_trylock(&a->lock))
+-		return -EBUSY;
+-	dev_info(dev, "USBC03A monitor start duration=%us off cdet=%d alert=%d\n",
+-		 seconds, gpiod_get_raw_value_cansleep(a->cdet),
+-		 gpiod_get_raw_value_cansleep(a->alert));
+-	ret = anx_on(a);
+-	if (ret)
+-		goto out;
+-	for (i = 0; i < 20; i++) {
+-		boot = i2c_smbus_read_byte_data(c, 0x12);
+-		hi = i2c_smbus_read_byte_data(c, 0x15);
+-		lo = i2c_smbus_read_byte_data(c, 0x16);
+-		if (boot >= 0 && (boot & 1) && hi == 0x20 && lo == 0x8b)
+-			break;
+-		msleep(50);
+-	}
+-	if (i == 20) {
+-		dev_err(dev, "USBC03 expected FW 208b not ready: boot=%d fw=%d/%d\n", boot, hi, lo);
+-		ret = -ETIMEDOUT;
+-		goto out;
+-	}
+-	pid = i2c_smbus_read_word_data(c, 0x02);
+-	if (pid != 0x7688) {
+-		ret = pid < 0 ? pid : -ENODEV;
+-		goto out;
+-	}
+-	dev_info(dev, "USBC03A FW=208b; acknowledge=%u; no VBUS or role changes\n", acknowledge);
+-	deadline = jiffies + seconds * HZ;
+-	for (i = 0; time_before(jiffies, deadline); i++) {
+-		v[0] = gpiod_get_raw_value_cansleep(a->cdet);
+-		v[1] = gpiod_get_raw_value_cansleep(a->alert);
+-		v[2] = i2c_smbus_read_byte_data(c, 0x28); /* MI1 IRQ status */
+-		v[3] = i2c_smbus_read_byte_data(c, 0x29); /* interface status */
+-		v[4] = i2c_smbus_read_byte_data(c, 0x2a); /* CC status */
+-		v[5] = i2c_smbus_read_byte_data(c, 0x40); /* analog status */
+-		v[6] = i2c_smbus_read_byte_data(c, 0x48); /* live Rd/Ra comparators */
+-		v[7] = i2c_smbus_read_byte_data(c, 0x0d); /* live Rp comparators */
+-		v[8] = i2c_smbus_read_byte_data(c, 0x4f); /* external IRQ source */
+-		for (n = 0; n < ARRAY_SIZE(v); n++) {
+-			if (v[n] < 0) {
+-				ret = v[n];
+-				dev_err(dev, "USBC03 sample %u field %u read error %d\n", i, n, ret);
+-				goto out;
++	} else {
++		ret = extcon_set_state_sync(a->extcon, EXTCON_USB_HOST, false);
++		if (ret) return ret;
++		ret = extcon_set_state_sync(a->extcon, EXTCON_USB, true);
++		if (ret) return ret;
++	}
++	a->host = host;
++	dev_info(&a->client->dev, "USBC04 extcon requested %s\n", host ? "host" : "peripheral");
++	return 0;
++}
++
++static void anx_vconn(struct h918_anx *a, bool on)
++{
++	if (a->vconn_on == on) return;
++	gpiod_set_value_cansleep(a->vconn, on);
++	a->vconn_on = on;
++	typec_set_vconn_role(a->port, on ? TYPEC_SOURCE : TYPEC_SINK);
++}
++
++static int anx_unpower(struct h918_anx *a)
++{
++	int ret = 0, err;
++	anx_vconn(a, false);
++	if (a->boost) {
++		ret = regulator_disable(a->vbus);
++		if (!ret) a->boost = false;
++		else dev_err(&a->client->dev, "USBC04 VBUS disable failed %d\n", ret);
++	}
++	err = anx_data(a, false);
++	return ret ?: err;
++}
++
++static void anx_report(struct h918_anx *a, int attached, int orient)
++{
++	struct typec_partner_desc desc = { .usb_pd = false, .accessory = TYPEC_ACCESSORY_NONE };
++	if (a->attached != attached && a->partner) {
++		typec_unregister_partner(a->partner);
++		a->partner = NULL;
++	}
++	if (attached && (a->attached != attached || a->orient != orient || !a->partner)) {
++		typec_set_data_role(a->port, attached == 2 ? TYPEC_HOST : TYPEC_DEVICE);
++		typec_set_pwr_role(a->port, attached == 2 ? TYPEC_SOURCE : TYPEC_SINK);
++		typec_set_vconn_role(a->port, attached == 2 && a->vconn_allowed && (a->intf & BIT(2)) ? TYPEC_SOURCE : TYPEC_SINK);
++		/* Do not advertise PD or unverified sink-current capability. */
++		typec_set_pwr_opmode(a->port, TYPEC_PWR_MODE_USB);
++		if (!a->partner) {
++			a->partner = typec_register_partner(a->port, &desc);
++			if (IS_ERR(a->partner)) {
++				dev_warn_ratelimited(&a->client->dev, "USBC04 partner register failed %ld\n", PTR_ERR(a->partner));
++				a->partner = NULL;
+ 			}
+ 		}
+-		cc1 = v[4] & 15;
+-		cc2 = (v[4] >> 4) & 15;
+-		/* Candidate orientation only, not valid for accessories or Ra-only. */
+-		orientation = "unknown";
+-		if ((cc1 == 1 || cc1 == 4 || cc1 == 8 || cc1 == 12) && (cc2 == 0 || cc2 == 2))
+-			orientation = "CC1";
+-		else if ((cc2 == 1 || cc2 == 4 || cc2 == 8 || cc2 == 12) && (cc1 == 0 || cc1 == 2))
+-			orientation = "CC2";
+-		/* A diagnostic classification only. Never drive power from it. */
+-		candidate = 0;
+-		if ((v[5] & 0x18) == 0x18 && (v[7] & 0xfc) &&
+-		    !(v[3] & BIT(3)))
+-			candidate = 1; /* UFP, VBUS/plug indication, live Rp */
+-		else if (!(v[5] & BIT(3)) && v[0] &&
+-			 (v[3] & (BIT(5) | BIT(3))) == (BIT(5) | BIT(3)) &&
+-			 ((cc1 == 1 && (v[6] & 0x0c) == 0x04) ||
+-			  (cc2 == 1 && (v[6] & 0x03) == 0x01)))
+-			candidate = 2; /* DFP, source request, live Rd */
+-		event = v[2] || (v[8] & BIT(2));
+-		/* Ignore idle DRP comparator chatter except at snapshots. */
+-		if (memcmp(v, prev, sizeof(prev)) || candidate != prev_candidate ||
+-		    !(i % 50) || (acknowledge && event)) {
+-			dev_info(dev, "USBC03A sample=%u cdet=%d alert=%d irq=%02x ext=%02x intf=%02x cc=%02x CC1=%s CC2=%s cached-orient=%s analog=%02x rd-ra=%02x rp=%02x candidate=%s data-bit=%s source-request=%u vconn-request=%u\n",
+-				 i, v[0], v[1], v[2], v[8], v[3], v[4], anx_cc_name(cc1), anx_cc_name(cc2), orientation,
+-				 v[5], v[6], v[7], candidate == 1 ? "sink" : candidate == 2 ? "source" : "none/unknown",
+-				 (v[3] & BIT(5)) ? "host" : "device", !!(v[3] & BIT(3)), !!(v[3] & BIT(2)));
+-			memcpy(prev, v, sizeof(prev));
+-			prev_candidate = candidate;
++	} else if (!attached && a->attached) {
++		typec_set_vconn_role(a->port, TYPEC_SINK);
++		typec_set_data_role(a->port, TYPEC_DEVICE);
++		typec_set_pwr_role(a->port, TYPEC_SINK);
++	}
++	if (a->attached != attached || a->orient != orient)
++		typec_set_orientation(a->port, !attached || !orient ? TYPEC_ORIENTATION_NONE :
++				orient == 1 ? TYPEC_ORIENTATION_NORMAL : TYPEC_ORIENTATION_REVERSE);
++	if (a->attached != attached || a->orient != orient)
++		dev_info(&a->client->dev, "USBC04 attach=%d orientation=%d intf=%02x cc=%02x analog=%02x rd=%02x rp=%02x\n",
++			 attached, orient, a->intf, a->cc, a->analog, a->rd, a->rp);
++	a->attached = attached;
++	a->orient = orient;
++}
++
++static int anx_sample(struct h918_anx *a)
++{
++	int ret, cdet;
++#define ANX_READ(field, reg) do { ret = i2c_smbus_read_byte_data(a->client, reg); if (ret < 0) return ret; a->field = ret; } while (0)
++	ANX_READ(irq, 0x28); ANX_READ(ext, 0x4f); ANX_READ(intf, 0x29); ANX_READ(cc, 0x2a);
++	ANX_READ(analog, 0x40); ANX_READ(rd, 0x48); ANX_READ(rp, 0x0d);
++#undef ANX_READ
++	cdet = gpiod_get_raw_value_cansleep(a->cdet);
++	if (cdet < 0) return cdet;
++	if (a->irq == 0xff) return -EIO;
++	/* Stop sourcing before acknowledging loss of source request. */
++	if (a->boost && (!cdet || (a->intf & 0x28) != 0x28 || (a->analog & BIT(3)))) {
++		ret = anx_unpower(a);
++		if (ret) return ret;
++		anx_report(a, 0, 0);
++	}
++	if (a->irq || (a->ext & BIT(2))) {
++		a->events++;
++		ret = anx_write(a, 0x28, 0);
++		if (ret) return ret;
++		ret = anx_write(a, 0x4f, BIT(2));
++		if (ret) return ret;
++	}
++	return cdet;
++}
++
++static void anx_work(struct work_struct *work)
++{
++	struct h918_anx *a = container_of(to_delayed_work(work), struct h918_anx, work);
++	int ret, cdet, candidate = 0, orient = 0, rd1, rd2;
++	bool rp1, rp2, source;
++	mutex_lock(&a->lock);
++	if (!a->mode || a->stopping) goto out;
++	ret = anx_sample(a);
++	if (ret < 0) goto fail;
++	cdet = ret;
++	rd1 = (a->rd >> 2) & 3;
++	rd2 = a->rd & 3;
++	rp1 = !!(a->rp & 0xe0);
++	rp2 = !!(a->rp & 0x1c);
++	source = cdet && (a->intf & 0x28) == 0x28 && !(a->analog & BIT(3));
++	if (source && ((rd1 == 1 && rd2 != 1) || (rd2 == 1 && rd1 != 1))) {
++		candidate = 2;
++		orient = rd1 == 1 ? 1 : 2;
++	} else if ((a->analog & 0x18) == 0x18 && (rp1 || rp2) && !(a->intf & 0x28)) {
++		candidate = 1;
++		orient = rp1 == rp2 ? 0 : rp1 ? 1 : 2;
++	}
++	if (a->boost) {
++		ret = regulator_is_enabled(a->vbus);
++		if (ret <= 0) { ret = ret ?: -EIO; goto fail; }
++		if (source && candidate != 2) {
++			/* Brief comparator chatter was observed with the OTG cable. */
++			if (++a->lost_rd < 3) goto again;
++			ret = anx_unpower(a);
++			if (ret) goto fail;
++			a->fault = true;
++		} else a->lost_rd = 0;
++	}
++	if (candidate != a->candidate) {
++		a->candidate = candidate;
++		a->stable = 1;
++		dev_info(&a->client->dev, "USBC04 candidate=%d cdet=%d intf=%02x analog=%02x rd=%02x rp=%02x cached-cc=%02x\n",
++			 candidate, cdet, a->intf, a->analog, a->rd, a->rp, a->cc);
++	} else if (a->stable < 3) a->stable++;
++	if (!candidate && !source) {
++		ret = anx_unpower(a);
++		if (ret) goto fail;
++		anx_report(a, 0, 0);
++		/* Only clear fault after stable removal of source request. */
++		if (a->stable >= 3) a->fault = false;
++		goto again;
++	}
++	if (a->stable < 3) goto again;
++	if (candidate == 1) {
++		ret = anx_unpower(a);
++		if (ret) goto fail;
++		anx_report(a, 1, orient);
++	} else if (candidate == 2 && a->mode == 2 && !a->fault) {
++		if (!a->boost) {
++			ret = regulator_enable(a->vbus);
++			if (ret) goto fail;
++			a->boost = true;
+ 		}
+-		if (acknowledge && event) {
+-			int irq_after, ext_after, alert_after;
+-
+-			/* LG anx7688_core.c alert worker: MI1 status clears with 0,
+-			 * then external soft IRQ source is acknowledged with BIT(2).
+-			 * No policy messages are processed by this diagnostic.
+-			 */
+-			if (v[2] == 0xff) {
+-				ret = -EIO;
+-				goto out;
+-			}
+-			ret = i2c_smbus_write_byte_data(c, 0x28, 0);
+-			if (ret < 0)
+-				goto out;
+-			ret = i2c_smbus_write_byte_data(c, 0x4f, BIT(2));
+-			if (ret < 0)
+-				goto out;
+-			irq_after = i2c_smbus_read_byte_data(c, 0x28);
+-			ext_after = i2c_smbus_read_byte_data(c, 0x4f);
+-			alert_after = gpiod_get_raw_value_cansleep(a->alert);
+-			dev_info(dev, "USBC03A ack irq=%02x->%d ext=%02x->%d alert=%d (after reads decimal)\n",
+-				 v[2], irq_after, v[8], ext_after, alert_after);
+-			if (irq_after < 0 || ext_after < 0 || alert_after < 0) {
+-				ret = -EIO;
+-				goto out;
+-			}
+-		}
+-		if (msleep_interruptible(100)) {
+-			ret = -EINTR;
+-			goto out;
+-		}
+-	}
+-	ret = 0;
++		/* Verify firmware request again after the regulator's startup delay. */
++		ret = anx_sample(a);
++		if (ret < 0) goto fail;
++		if (!a->boost) { anx_report(a, 0, 0); goto again; }
++		ret = regulator_is_enabled(a->vbus);
++		if (ret <= 0) { ret = ret ?: -EIO; goto fail; }
++		anx_vconn(a, a->vconn_allowed && !!(a->intf & BIT(2)));
++		ret = anx_data(a, true);
++		if (ret) goto fail;
++		anx_report(a, 2, orient);
++	} else if (candidate == 2) {
++		anx_report(a, 0, 0); /* observe source request; do not claim active source */
++	}
++	goto again;
++fail:
++	a->errors++;
++	a->fault = true;
++	dev_err_ratelimited(&a->client->dev, "USBC04 state error %d; source latched off until detach/rearm\n", ret);
++	anx_unpower(a);
++	anx_report(a, 0, 0);
++again:
++	if (a->mode && !a->stopping)
++		mod_delayed_work(system_wq, &a->work, msecs_to_jiffies(a->boost ? 30 : 100));
+ out:
++	mutex_unlock(&a->lock);
++}
++
++static irqreturn_t anx_irq(int irq, void *data)
++{
++	struct h918_anx *a = data;
++	if (READ_ONCE(a->mode) && !READ_ONCE(a->stopping))
++		mod_delayed_work(system_wq, &a->work, 0);
++	return IRQ_HANDLED;
++}
++
++static int anx_stop_locked(struct h918_anx *a)
++{
++	int ret, err;
++	mutex_lock(&a->lock);
++	a->stopping = true;
++	a->mode = 0;
++	mutex_unlock(&a->lock);
++	synchronize_irq(a->cdet_irq);
++	synchronize_irq(a->alert_irq);
++	cancel_delayed_work_sync(&a->work);
++	mutex_lock(&a->lock);
++	ret = anx_unpower(a);
++	anx_report(a, 0, 0);
+ 	err = anx_off(a);
+-	if (err && !ret)
+-		ret = err;
+-	dev_info(dev, "USBC03A monitor complete ret=%d rails-held=%d/%d\n", ret, a->on10, a->on33);
+ 	mutex_unlock(&a->lock);
+-	return ret ? ret : count;
+-}
+-static ssize_t monitor_store(struct device *dev, struct device_attribute *attr,
+-			     const char *buf, size_t count)
+-{
+-	return anx_monitor(dev, buf, count, false);
+-}
+-static DEVICE_ATTR_WO(monitor);
+-
+-static ssize_t monitor_ack_store(struct device *dev, struct device_attribute *attr,
+-				 const char *buf, size_t count)
+-{
+-	return anx_monitor(dev, buf, count, true);
+-}
+-static DEVICE_ATTR_WO(monitor_ack);
+-
+-static struct attribute *anx_attrs[] = {
+-	&dev_attr_qualify.attr, &dev_attr_cable_levels.attr, &dev_attr_monitor.attr, &dev_attr_monitor_ack.attr, NULL,
+-};
++	return ret ?: err;
++}
++
++static int anx_stop(struct h918_anx *a)
++{
++	int ret;
++	mutex_lock(&a->control);
++	ret = anx_stop_locked(a);
++	mutex_unlock(&a->control);
++	return ret;
++}
++
++static ssize_t run_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	return sysfs_emit(buf, "%d\n", READ_ONCE(a->mode));
++}
++static ssize_t run_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	int mode, ret;
++	ret = kstrtoint(buf, 0, &mode);
++	if (ret) return ret;
++	if (mode < 0 || mode > 2) return -EINVAL;
++	if (!mode) { ret = anx_stop(a); return ret ?: count; }
++	mutex_lock(&a->control);
++	mutex_lock(&a->lock);
++	if (a->mode) { ret = -EBUSY; goto out; }
++	if (a->boost) { ret = -EBUSY; goto out; }
++	ret = anx_init(a);
++	if (ret) { anx_off(a); goto out; }
++	a->stopping = false;
++	a->fault = false;
++	a->candidate = a->stable = a->lost_rd = 0;
++	a->mode = mode;
++	mod_delayed_work(system_wq, &a->work, 0);
++out:
++	mutex_unlock(&a->lock);
++	mutex_unlock(&a->control);
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(run);
++
++static ssize_t vconn_enable_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	return sysfs_emit(buf, "%u\n", READ_ONCE(a->vconn_allowed));
++}
++static ssize_t vconn_enable_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	bool v;
++	int ret = kstrtobool(buf, &v);
++	if (ret) return ret;
++	mutex_lock(&a->lock);
++	a->vconn_allowed = v;
++	if (!v) anx_vconn(a, false);
++	mutex_unlock(&a->lock);
++	return count;
++}
++static DEVICE_ATTR_RW(vconn_enable);
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	ssize_t n;
++	mutex_lock(&a->lock);
++	n = sysfs_emit(buf, "mode=%d attached=%d candidate=%d stable=%d orient=%d boost_ref=%d boost_hw=%d host_request=%d fault=%d vconn_allowed=%d events=%u errors=%u\nintf=%02x cached_cc=%02x analog=%02x rd=%02x rp=%02x irq=%02x ext=%02x cdet=%d alert=%d\n",
++		a->mode, a->attached, a->candidate, a->stable, a->orient, a->boost,
++		regulator_is_enabled(a->vbus), a->host, a->fault, a->vconn_allowed, a->events, a->errors,
++		a->intf, a->cc, a->analog, a->rd, a->rp, a->irq, a->ext,
++		gpiod_get_raw_value_cansleep(a->cdet), gpiod_get_raw_value_cansleep(a->alert));
++	mutex_unlock(&a->lock);
++	return n;
++}
++static DEVICE_ATTR_RO(status);
++static struct attribute *anx_attrs[] = { &dev_attr_run.attr, &dev_attr_status.attr, &dev_attr_vconn_enable.attr, NULL };
+ ATTRIBUTE_GROUPS(anx);
+ 
++static void anx_unregister_port(void *data)
++{
++	typec_unregister_port(data);
++}
+ static int h918_anx_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+ 	struct h918_anx *a;
+-	int ret;
+-
+-	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA))
+-		return -EOPNOTSUPP;
++	static const struct typec_capability cap = {
++		.type = TYPEC_PORT_DRP, .data = TYPEC_PORT_DRD, .revision = USB_TYPEC_REV_1_2,
++		.prefer_role = TYPEC_SINK, .orientation_aware = 1,
++	};
++	int ret, irq;
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA)) return -EOPNOTSUPP;
+ 	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
+-	if (!a)
+-		return -ENOMEM;
++	if (!a) return -ENOMEM;
+ 	a->client = client;
+ 	mutex_init(&a->lock);
+-	a->avdd10 = devm_regulator_get(dev, "avdd10");
+-	if (IS_ERR(a->avdd10))
+-		return dev_err_probe(dev, PTR_ERR(a->avdd10), "AVDD10\n");
+-	a->avdd33 = devm_regulator_get(dev, "avdd33");
+-	if (IS_ERR(a->avdd33))
+-		return dev_err_probe(dev, PTR_ERR(a->avdd33), "AVDD33\n");
++	mutex_init(&a->control);
++	INIT_DELAYED_WORK(&a->work, anx_work);
++#define GET_R(field, name) do { a->field = devm_regulator_get(dev, name); if (IS_ERR(a->field)) return dev_err_probe(dev, PTR_ERR(a->field), name " supply\n"); } while (0)
++	GET_R(avdd10, "avdd10"); GET_R(avdd33, "avdd33"); GET_R(vbus, "vbus");
++#undef GET_R
+ 	ret = regulator_set_voltage(a->avdd10, 1000000, 1000000);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "AVDD10 1.0V request\n");
++	if (ret) return ret;
+ 	ret = regulator_set_voltage(a->avdd33, 3300000, 3300000);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "AVDD33 3.3V request\n");
+-	a->enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
+-	if (IS_ERR(a->enable))
+-		return dev_err_probe(dev, PTR_ERR(a->enable), "enable GPIO\n");
+-	a->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+-	if (IS_ERR(a->reset))
+-		return dev_err_probe(dev, PTR_ERR(a->reset), "reset GPIO\n");
+-	a->cdet = devm_gpiod_get(dev, "cable-detect", GPIOD_IN);
+-	if (IS_ERR(a->cdet))
+-		return dev_err_probe(dev, PTR_ERR(a->cdet), "cable GPIO\n");
+-	a->alert = devm_gpiod_get(dev, "alert", GPIOD_IN);
+-	if (IS_ERR(a->alert))
+-		return dev_err_probe(dev, PTR_ERR(a->alert), "alert GPIO\n");
++	if (ret) return ret;
++#define GET_G(field, name, flags) do { a->field = devm_gpiod_get(dev, name, flags); if (IS_ERR(a->field)) return dev_err_probe(dev, PTR_ERR(a->field), name " GPIO\n"); } while (0)
++	GET_G(enable, "enable", GPIOD_OUT_LOW); GET_G(reset, "reset", GPIOD_OUT_HIGH);
++	GET_G(cdet, "cable-detect", GPIOD_IN); GET_G(alert, "alert", GPIOD_IN);
++	GET_G(vconn, "vconn", GPIOD_OUT_LOW);
++#undef GET_G
++	a->port = typec_register_port(dev, &cap);
++	if (IS_ERR(a->port)) return PTR_ERR(a->port);
++	ret = devm_add_action_or_reset(dev, anx_unregister_port, a->port);
++	if (ret) return ret;
++	a->extcon = devm_extcon_dev_allocate(dev, h918_cables);
++	if (IS_ERR(a->extcon)) return PTR_ERR(a->extcon);
++	ret = devm_extcon_dev_register(dev, a->extcon);
++	if (ret) return ret;
++	ret = extcon_set_state_sync(a->extcon, EXTCON_USB, true);
++	if (ret) return ret;
+ 	i2c_set_clientdata(client, a);
+-	dev_info(dev, "USBC03A diagnostic bound; qualify, monitor, monitor_ack manual only\n");
++	irq = gpiod_to_irq(a->cdet);
++	if (irq < 0) return irq;
++	a->cdet_irq = irq;
++	ret = devm_request_threaded_irq(dev, irq, NULL, anx_irq, IRQF_ONESHOT | IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING, "h918-anx-cdet", a);
++	if (ret) return ret;
++	irq = gpiod_to_irq(a->alert);
++	if (irq < 0) return irq;
++	a->alert_irq = irq;
++	ret = devm_request_threaded_irq(dev, irq, NULL, anx_irq, IRQF_ONESHOT | IRQF_TRIGGER_FALLING, "h918-anx-alert", a);
++	if (ret) return ret;
++	dev_info(dev, "USBC04 registered Type-C/extcon; run=0 peripheral fallback, run=1 observe, run=2 auto source\n");
+ 	return 0;
+ }
+-
+-static void h918_anx_remove(struct i2c_client *client)
+-{
+-	struct h918_anx *a = i2c_get_clientdata(client);
+-	int ret;
+-	mutex_lock(&a->lock);
+-	ret = anx_off(a);
+-	if (ret)
+-		dev_err(&client->dev, "USBC02 remove power-down failed: %d\n", ret);
+-	mutex_unlock(&a->lock);
+-}
+-
+-static const struct of_device_id anx_of_match[] = {
+-	{ .compatible = "lge,h918-anx7688-diagnostic" }, { }
+-};
++static void h918_anx_remove(struct i2c_client *client) { anx_stop(i2c_get_clientdata(client)); }
++static void h918_anx_shutdown(struct i2c_client *client) { anx_stop(i2c_get_clientdata(client)); }
++static int h918_anx_suspend(struct device *dev) { return anx_stop(dev_get_drvdata(dev)); }
++static DEFINE_SIMPLE_DEV_PM_OPS(anx_pm, h918_anx_suspend, NULL);
++static const struct of_device_id anx_of_match[] = { { .compatible = "lge,h918-anx7688-diagnostic" }, {} };
+ MODULE_DEVICE_TABLE(of, anx_of_match);
+ static struct i2c_driver anx_driver = {
+-	.driver = { .name = "h918-anx7688-diag", .of_match_table = anx_of_match, .dev_groups = anx_groups },
+-	.probe = h918_anx_probe,
+-	.remove = h918_anx_remove,
++	.driver = { .name = "h918-anx7688-diag", .of_match_table = anx_of_match, .dev_groups = anx_groups, .pm = pm_sleep_ptr(&anx_pm) },
++	.probe = h918_anx_probe, .remove = h918_anx_remove, .shutdown = h918_anx_shutdown,
+ };
+ module_i2c_driver(anx_driver);
+-MODULE_DESCRIPTION("LG H918 ANX7688 USBC03A qualification and event monitor driver");
++MODULE_DESCRIPTION("LG H918 ANX7688 basic Type-C and DWC3 extcon driver");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/h918_pmi8996_power.c b/drivers/power/supply/h918_pmi8996_power.c
+--- a/drivers/power/supply/h918_pmi8996_power.c
++++ b/drivers/power/supply/h918_pmi8996_power.c
+@@ -14,6 +14,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/of_regulator.h>
++#include <linux/interrupt.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
+ #include <linux/unaligned.h>
+@@ -57,6 +60,8 @@
+ 	struct power_supply *battery, *usb, *dc;
+ 	struct h918_sample sample;
+ 	bool ima_fault;
++	struct mutex otg_lock;
++	unsigned int otg_saved[5], otg_saved_count;
+ };
+ 
+ static int h918_ima_ready(struct h918_power *p)
+@@ -472,6 +477,197 @@
+ 	cancel_delayed_work_sync(&p->work);
+ }
+ 
++/* USBC04: PMI8996 full SMBCHG, vendor qpnp-smbcharger.c. No PD voltage changes. */
++static const struct { unsigned int reg, mask, val; } otg_settings[] = {
++	{ 0x16e2, BIT(2), 0 }, /* FLASH_ICL_DISABLE_WA: keep ICL loop enabled */
++	{ 0x11f6, BIT(2), BIT(2) }, /* disable pulse skipping */
++	{ 0x12f6, 3, 3 }, /* LG switching frequency */
++	{ 0x11f2, 3, 1 }, /* 2.9 V UVLO */
++	{ 0x11f3, 3, 1 }, /* 600 mA hardware limit; advertise default USB current */
++};
++
++static int h918_otg_secure(struct h918_power *p, unsigned int reg,
++			   unsigned int mask, unsigned int val)
++{
++	unsigned int old;
++	int ret = regmap_read(p->map, reg, &old);
++
++	if (ret)
++		return ret;
++	ret = regmap_write(p->map, (reg & ~0xff) + 0xd0, 0xa5);
++	if (ret)
++		return ret;
++	return regmap_write(p->map, reg, (old & ~mask) | (val & mask));
++}
++
++/* Caller holds otg_lock. Restore only the settings owned by this driver. */
++static int h918_otg_off(struct h918_power *p)
++{
++	int ret, err;
++	unsigned int v;
++
++	ret = regmap_update_bits(p->map, 0x1242, BIT(0), 0);
++	if (ret)
++		return ret;
++	ret = regmap_read(p->map, 0x1242, &v);
++	if (ret || (v & BIT(0)))
++		return ret ?: -EIO;
++	while (p->otg_saved_count) {
++		unsigned int i = p->otg_saved_count - 1;
++
++		err = h918_otg_secure(p, otg_settings[i].reg,
++				otg_settings[i].mask, p->otg_saved[i]);
++		if (err) {
++			dev_err(p->dev, "USBC04 restore %#x failed: %d\n", otg_settings[i].reg, err);
++			return err;
++		}
++		p->otg_saved_count--;
++	}
++	return 0;
++}
++
++static int h918_otg_enable(struct regulator_dev *rdev)
++{
++	struct h918_power *p = rdev_get_drvdata(rdev);
++	unsigned int usb, input, cmd, bat, v, i;
++	int ret;
++
++	mutex_lock(&p->otg_lock);
++	if (p->otg_saved_count) {
++		ret = -EBUSY;
++		goto out;
++	}
++	/* Fail closed on an already active source or sensed external VBUS.
++	 * USBIN RT status + input status are not a precision vSafe0V ADC.
++	 * Caller must also establish live, unambiguous Type-C source attach.
++	 */
++	ret = regmap_read(p->map, 0x1242, &cmd);
++	if (ret) goto out;
++	ret = regmap_read(p->map, 0x1310, &usb);
++	if (ret) goto out;
++	ret = regmap_read(p->map, 0x130d, &input);
++	if (ret) goto out;
++	ret = regmap_read(p->map, 0x1210, &bat);
++	if (ret) goto out;
++	ret = regmap_read(p->map, 0x11f1, &v);
++	if (ret) goto out;
++	if ((cmd & 1) || (usb & (BIT(2) | BIT(1))) || !(usb & BIT(0)) ||
++	    (input & GENMASK(5, 3)) || (bat & (BIT(6)|BIT(7)|BIT(4)|BIT(0)|BIT(2))) ||
++	    ((v & GENMASK(3,2)) == 4)) {
++		dev_warn(p->dev, "USBC04 boost blocked cmd=%02x usb=%02x input=%02x bat=%02x cfg=%02x\n", cmd, usb, input, bat, v);
++		ret = -EBUSY;
++		goto out;
++	}
++	mutex_lock(&p->lock);
++	ret = (!p->sample.gauge_valid || p->sample.uv < 3400000 ||
++	       ktime_get_boottime_seconds() - p->sample.timestamp > 15) ? -EAGAIN : 0;
++	mutex_unlock(&p->lock);
++	if (ret) goto out;
++	for (i = 0; i < ARRAY_SIZE(otg_settings); i++) {
++		ret = regmap_read(p->map, otg_settings[i].reg, &v);
++		if (ret) goto rollback;
++		p->otg_saved[i] = v;
++		p->otg_saved_count = i + 1;
++		ret = h918_otg_secure(p, otg_settings[i].reg, otg_settings[i].mask,
++				      otg_settings[i].val);
++		if (ret) goto rollback;
++		if (i == 1) msleep(20);
++	}
++	/* Recheck after configuration, before enabling boost. */
++	ret = regmap_read(p->map, 0x1310, &usb);
++	if (ret) goto rollback;
++	ret = regmap_read(p->map, 0x130d, &input);
++	if (ret) goto rollback;
++	if ((usb & (BIT(2)|BIT(1))) || !(usb & BIT(0)) || (input & GENMASK(5,3))) {
++		ret = -EBUSY;
++		goto rollback;
++	}
++	ret = regmap_update_bits(p->map, 0x1242, BIT(0), BIT(0));
++	if (ret) goto rollback;
++	ret = regmap_read(p->map, 0x1242, &v);
++	if (ret || !(v & 1)) { ret = ret ?: -EIO; goto rollback; }
++	dev_info(p->dev, "USBC04 OTG boost enabled, limit 600mA\n");
++	goto out;
++rollback:
++	if (h918_otg_off(p))
++		dev_err(p->dev, "USBC04 OTG rollback failed\n");
++out:
++	mutex_unlock(&p->otg_lock);
++	return ret;
++}
++
++static int h918_otg_disable(struct regulator_dev *rdev)
++{
++	struct h918_power *p = rdev_get_drvdata(rdev);
++	int ret;
++	mutex_lock(&p->otg_lock);
++	ret = h918_otg_off(p);
++	mutex_unlock(&p->otg_lock);
++	dev_info(p->dev, "USBC04 OTG disable ret=%d\n", ret);
++	return ret;
++}
++
++static int h918_otg_is_enabled(struct regulator_dev *rdev)
++{
++	struct h918_power *p = rdev_get_drvdata(rdev);
++	unsigned int v;
++	int ret = regmap_read(p->map, 0x1242, &v);
++	return ret ?: !!(v & BIT(0));
++}
++
++static const struct regulator_ops h918_otg_ops = {
++	.enable = h918_otg_enable, .disable = h918_otg_disable,
++	.is_enabled = h918_otg_is_enabled,
++};
++static const struct regulator_desc h918_otg_desc = {
++	.name = "h918-otg-vbus", .type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE, .ops = &h918_otg_ops,
++	.n_voltages = 1, .fixed_uV = 5000000,
++};
++
++static irqreturn_t h918_otg_fault(int irq, void *data)
++{
++	struct h918_power *p = data;
++	mutex_lock(&p->otg_lock);
++	if (p->otg_saved_count) {
++		dev_err(p->dev, "USBC04 OTG fault IRQ %d, disabling boost; no automatic retry\n", irq);
++		if (h918_otg_off(p))
++			dev_err(p->dev, "USBC04 emergency boost disable failed\n");
++	}
++	mutex_unlock(&p->otg_lock);
++	return IRQ_HANDLED;
++}
++
++static int h918_otg_register(struct platform_device *pdev, struct h918_power *p)
++{
++	struct regulator_config cfg = { .dev = p->dev, .driver_data = p };
++	struct regulator_dev *rdev;
++	struct device_node *np;
++	unsigned int v;
++	int ret, irq, i;
++	static const char * const names[] = { "otg-fail", "otg-oc" };
++
++	mutex_init(&p->otg_lock);
++	ret = regmap_read(p->map, 0x1105, &v);
++	if (ret || v != 8)
++		return dev_err_probe(p->dev, ret ?: -ENODEV, "USBC04 unexpected OTG subtype\n");
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		irq = platform_get_irq_byname(pdev, names[i]);
++		if (irq < 0) return irq;
++		ret = devm_request_threaded_irq(p->dev, irq, NULL, h918_otg_fault,
++						IRQF_ONESHOT, names[i], p);
++		if (ret) return ret;
++	}
++	np = of_get_child_by_name(p->dev->of_node, "otg-vbus");
++	if (!np) return -ENODEV;
++	cfg.of_node = np;
++	cfg.init_data = of_get_regulator_init_data(p->dev, np, &h918_otg_desc);
++	if (!cfg.init_data) { of_node_put(np); return -EINVAL; }
++	rdev = devm_regulator_register(p->dev, &h918_otg_desc, &cfg);
++	of_node_put(np);
++	return PTR_ERR_OR_ZERO(rdev);
++}
++
+ static int h918_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -525,10 +721,13 @@
+ 	p->dc = devm_power_supply_register(dev, &h918_dc_desc, &cfg);
+ 	if (IS_ERR(p->dc))
+ 		return PTR_ERR(p->dc);
++	ret = h918_otg_register(pdev, p);
++	if (ret)
++		return dev_err_probe(dev, ret, "USBC04 OTG registration\n");
+ 	ret = devm_add_action_or_reset(dev, h918_cancel, p);
+ 	if (ret)
+ 		return ret;
+-	dev_info(dev, "POWER01: PMI8996 MEMIF rev3; charger status=%d FG sample=%d SOC=%d; no charger/profile writes\n",
++	dev_info(dev, "POWER01: PMI8996 MEMIF rev3; charger status=%d FG sample=%d SOC=%d; telemetry and USBC04 OTG regulator\n",
+ 		 p->sample.status_valid, p->sample.gauge_valid, p->sample.soc_valid);
+ 	schedule_delayed_work(&p->work, msecs_to_jiffies(5000));
+ 	return 0;
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -297,7 +297,8 @@
+ };
+ 
+ &usb3_dwc3 {
+-	dr_mode = "peripheral";
++	dr_mode = "otg";
++	extcon = <&h918_anx>;
+ 	phys = <&hsusb_phy1>, <&usb3phy>;
+ 	phy-names = "usb2-phy", "usb3-phy";
+ 	maximum-speed = "super-speed";
+@@ -1099,8 +1100,10 @@
+ };
+ 
+ &blsp1_i2c6 {
+-	usb-c-controller@28 {
++	h918_anx: usb-c-controller@28 {
+ 		compatible = "lge,h918-anx7688-diagnostic";
++		vbus-supply = <&h918_otg_vbus>;
++		vconn-gpios = <&pm8994_gpios 1 GPIO_ACTIVE_HIGH>;
+ 		reg = <0x28>;
+ 		avdd10-supply = <&h918_anx_avdd10>;
+ 		avdd33-supply = <&h918_anx_avdd33>;
+@@ -1112,3 +1115,19 @@
+ 		pinctrl-0 = <&h918_anx_cdet &h918_anx_alert &h918_anx_outputs>;
+ 	};
+ };
++
++/* USBC04: both DWC3 legacy glue and its core consume the same extcon. */
++&usb3 {
++	extcon = <&h918_anx>;
++};
++
++&h918_power {
++	interrupt-parent = <&spmi_bus>;
++	interrupts = <2 0x13 3 1>, <2 0x13 4 1>;
++	interrupt-names = "otg-fail", "otg-oc";
++	h918_otg_vbus: otg-vbus {
++		regulator-name = "h918-otg-vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++	};
++};
+diff --git a/drivers/usb/misc/Kconfig b/drivers/usb/misc/Kconfig
+--- a/drivers/usb/misc/Kconfig
++++ b/drivers/usb/misc/Kconfig
+@@ -361,9 +361,8 @@
+ 	  connected to USB-SD converter which mounts the root filesystem.
+ 
+ config USB_H918_ANX7688_DIAG
+-	tristate "LG H918 ANX7688 diagnostic driver"
+-	depends on I2C && GPIOLIB && REGULATOR
+-	help
+-	  Explicitly triggered power and identification test for the LG V20.
+-	  Does not change USB roles, source VBUS or program firmware.
+-
++	tristate "LG H918 ANX7688 USB-C controller"
++	depends on I2C && GPIOLIB && REGULATOR && EXTCON && TYPEC
++	help
++	  LG V20 basic Type-C role and 5V power integration with legacy DWC3.
++	  Runtime opt-in; no USB PD contract or EEPROM programming.
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1205,7 +1205,7 @@
+ 
+ config BATTERY_H918_PMI8996
+ 	tristate "LG H918 PMI8996 battery and charger telemetry"
+-	depends on OF && MFD_SPMI_PMIC && IIO
++	depends on OF && MFD_SPMI_PMIC && IIO && REGULATOR
+ 	help
+ 	  Expose the retained PMI8996 fuel-gauge profile and SMBCHG status
+ 	  on the LG V20 H918. Does not configure charging or load a profile.

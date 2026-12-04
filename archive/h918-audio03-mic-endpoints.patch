@@ -1,0 +1,21 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index cbe1be9..e1dbe4b 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -798,8 +798,16 @@
+ &sound {
+ 	compatible = "qcom,apq8096-sndcard";
+ 	model = "LG-H918";
++	/* Physical microphone endpoints complete the DAPM signal paths. */
++	widgets = "Microphone", "Internal Mic 1",
++		  "Microphone", "Internal Mic 2",
++		  "Microphone", "Internal Mic 3";
++
+ 	/* Elsa microphone supplies, gated by the active capture path. */
+ 	audio-routing = "RX_BIAS", "MCLK",
++			"DMIC0", "Internal Mic 1",
++			"DMIC2", "Internal Mic 2",
++			"DMIC4", "Internal Mic 3",
+ 			"DMIC0", "MIC BIAS1",
+ 			"DMIC2", "MIC BIAS3",
+ 			"DMIC4", "MIC BIAS4",

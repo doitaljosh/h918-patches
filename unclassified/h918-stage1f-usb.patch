@@ -1,0 +1,43 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -207,3 +207,39 @@
+ 	reg = <0x0 0x80000000 0x0 0x80000000
+ 	       0x1 0x00000000 0x0 0x7e4c0000>;
+ };
++
++/*
++ * Stage 1F USB diagnostic: USB2-only peripheral on the primary DWC3.
++ * The ANX7688 Type-C/PD controller is NOT brought up by this patch.
++ * This is a first enumeration experiment, not production USB-C support.
++ */
++&rpm_requests {
++	regulators {
++		vreg_l24a_3p075: l24 {
++			regulator-name = "vreg_l24a_3p075";
++			regulator-min-microvolt = <3075000>;
++			regulator-max-microvolt = <3075000>;
++			regulator-allow-set-load;
++		};
++	};
++};
++
++&hsusb_phy1 {
++	vdd-supply = <&vreg_l28a_0p925>;
++	vdda-pll-supply = <&vreg_l12a_1p8>;
++	vdda-phy-dpdm-supply = <&vreg_l24a_3p075>;
++	status = "okay";
++};
++
++&usb3 {
++	qcom,select-utmi-as-pipe-clk;
++	status = "okay";
++};
++
++&usb3_dwc3 {
++	dr_mode = "peripheral";
++	/* Keep SuperSpeed out of the first USB gadget experiment. */
++	phys = <&hsusb_phy1>;
++	phy-names = "usb2-phy";
++	maximum-speed = "high-speed";
++};

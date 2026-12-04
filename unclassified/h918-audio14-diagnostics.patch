@@ -1,0 +1,105 @@
+--- a/sound/soc/codecs/wcd9335.c
++++ b/sound/soc/codecs/wcd9335.c
+@@ -2001,29 +2001,40 @@
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		cfg = &dai_data->sconfig;
+-		if (dai->id == AIF_MIX1_PB) {
+-			ret = slim_stream_prepare(dai_data->sruntime, cfg);
+-			if (ret) {
+-				dev_err(wcd->dev, "Tasha MIX1 prepare failed: %d\n", ret);
+-				return ret;
+-			}
+-			ret = slim_stream_enable(dai_data->sruntime);
+-			if (ret) {
+-				dev_err(wcd->dev, "Tasha MIX1 enable failed: %d\n", ret);
+-				slim_stream_unprepare(dai_data->sruntime);
+-				return ret;
+-			}
++		if (!dai_data->sruntime)
++			return -EINVAL;
++		dev_info(wcd->dev, "H918 AUDIO14 %s cmd=%d rate=%u bits=%u channels=%u mask=%#lx\n",
++			 dai->name, cmd, cfg->rate, cfg->bps, cfg->ch_count,
++			 cfg->port_mask);
++		{
++			struct wcd9335_slim_ch *ch;
++
++			list_for_each_entry(ch, &dai_data->slim_ch_list, list)
++				dev_info(wcd->dev, "H918 AUDIO14 %s port=%u channel=%u shift=%u\n",
++					 dai->name, ch->port, ch->ch_num, ch->shift);
++		}
++		ret = slim_stream_prepare(dai_data->sruntime, cfg);
++		dev_info(wcd->dev, "H918 AUDIO14 %s prepare=%d\n", dai->name, ret);
++		if (ret)
++			return ret;
++		ret = slim_stream_enable(dai_data->sruntime);
++		dev_info(wcd->dev, "H918 AUDIO14 %s enable=%d\n", dai->name, ret);
++		if (ret) {
++			slim_stream_unprepare(dai_data->sruntime);
++			return ret;
++		}
++		if (dai->id == AIF_MIX1_PB)
+ 			dev_info(wcd->dev, "Tasha MIX1 SLIM stream enabled\n");
+-		} else {
+-			slim_stream_prepare(dai_data->sruntime, cfg);
+-			slim_stream_enable(dai_data->sruntime);
+-		}
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+-		slim_stream_disable(dai_data->sruntime);
+-		slim_stream_unprepare(dai_data->sruntime);
++		if (!dai_data->sruntime)
++			return 0;
++		ret = slim_stream_disable(dai_data->sruntime);
++		dev_info(wcd->dev, "H918 AUDIO14 %s cmd=%d disable=%d\n", dai->name, cmd, ret);
++		ret = slim_stream_unprepare(dai_data->sruntime);
++		dev_info(wcd->dev, "H918 AUDIO14 %s unprepare=%d\n", dai->name, ret);
+ 		break;
+ 	default:
+ 		break;
+@@ -3942,6 +3953,35 @@
+ 	return 0;
+ }
+ 
++/* H918 AUDIO14: read actual codec state, not only the regmap cache. */
++static void wcd9335_h918_dump_ear(struct snd_soc_component *comp)
++{
++	struct wcd9335_codec *wcd = dev_get_drvdata(comp->dev);
++	static const unsigned int regs[] = {
++		WCD9335_CDC_RX_INP_MUX_RX_INT0_CFG0,
++		WCD9335_CDC_RX_INP_MUX_RX_INT0_CFG1,
++		WCD9335_CDC_RX0_RX_PATH_CTL,
++		WCD9335_CDC_RX0_RX_PATH_CFG0,
++		WCD9335_CDC_RX0_RX_PATH_CFG1,
++		WCD9335_CDC_RX0_RX_PATH_MIX_CTL,
++		WCD9335_CDC_RX0_RX_VOL_CTL,
++		WCD9335_ANA_EAR,
++		WCD9335_CODEC_RPM_CLK_MCLK_CFG,
++		WCD9335_CDC_CLK_RST_CTRL_MCLK_CONTROL,
++		WCD9335_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
++	};
++	unsigned int value;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		ret = regmap_read_bypassed(wcd->regmap, regs[i], &value);
++		if (ret)
++			dev_warn(wcd->dev, "H918 AUDIO14 EAR reg %#06x error=%d\n", regs[i], ret);
++		else
++			dev_info(wcd->dev, "H918 AUDIO14 EAR reg %#06x = %#04x\n", regs[i], value);
++	}
++}
++
+ static int wcd9335_codec_enable_ear_pa(struct snd_soc_dapm_widget *w,
+ 				       struct snd_kcontrol *kc, int event)
+ {
+@@ -3965,6 +4005,7 @@
+ 					WCD9335_CDC_RX0_RX_PATH_MIX_CTL,
+ 					WCD9335_CDC_RX_PGA_MUTE_EN_MASK,
+ 					WCD9335_CDC_RX_PGA_MUTE_DISABLE);
++		wcd9335_h918_dump_ear(comp);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		/* 5ms sleep is required after PA is disabled as per

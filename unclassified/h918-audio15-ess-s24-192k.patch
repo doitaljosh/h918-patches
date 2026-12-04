@@ -1,0 +1,65 @@
+--- a/sound/soc/codecs/es9218-h918.c
++++ b/sound/soc/codecs/es9218-h918.c
+@@ -29,7 +29,7 @@
+ };
+ static const struct step pcm_init[] = {
+  W(5,0x75), W(7,0xa0), W(11,0x90), W(13,0), W(27,0xc4), W(29,5),
+- W(1,0), /* 16-bit I2S, downstream PCM configuration */
++ W(1,0x80), /* I2S: 32-bit slots, 24 valid PCM bits */
+  W(17,0x9d), W(18,0xfc), W(19,0xd6), W(20,0x78),
+  W(3,0x4f), /* normal 32-ohm analog attenuation */
+ };
+@@ -139,7 +139,7 @@
+  ret=RUN(e,hifi_b); if (ret) goto fail;
+  gpiod_set_value_cansleep(e->mode,1);
+  e->hifi=e->active=true;
+- dev_info(e->dev,"ES9218 HiFi1 active, 48kHz stereo S16_LE\n");
++ dev_info(e->dev,"ES9218 HiFi1 active, 192kHz stereo S24_LE (32-bit I2S slots)\n");
+  return 0;
+ fail:
+  dev_err(e->dev,"ES9218 start failed: %d\n",ret);
+@@ -189,7 +189,7 @@
+ static const struct snd_soc_dapm_route routes[]={ {"ES9218 HPOUT",NULL,"ES9218 DAC"} };
+ static int ess_params(struct snd_pcm_substream *s,struct snd_pcm_hw_params *p,struct snd_soc_dai *d)
+ {
+- return params_rate(p)==48000 && params_channels(p)==2 && params_format(p)==SNDRV_PCM_FORMAT_S16_LE ? 0:-EINVAL;
++ return params_rate(p)==192000 && params_channels(p)==2 && params_format(p)==SNDRV_PCM_FORMAT_S24_LE ? 0:-EINVAL;
+ }
+ static int ess_fmt(struct snd_soc_dai *d,unsigned int fmt)
+ {
+@@ -198,7 +198,7 @@
+ }
+ static const struct snd_soc_dai_ops ops={.hw_params=ess_params,.set_fmt=ess_fmt};
+ static struct snd_soc_dai_driver dai={
+- .name="es9218-hifi", .playback={.stream_name="ES9218 Playback",.channels_min=2,.channels_max=2,.rates=SNDRV_PCM_RATE_48000,.formats=SNDRV_PCM_FMTBIT_S16_LE},.ops=&ops,
++ .name="es9218-hifi", .playback={.stream_name="ES9218 Playback",.channels_min=2,.channels_max=2,.rates=SNDRV_PCM_RATE_192000,.formats=SNDRV_PCM_FMTBIT_S24_LE},.ops=&ops,
+ };
+ static const struct snd_soc_component_driver component={
+  .controls=controls,.num_controls=ARRAY_SIZE(controls),.dapm_widgets=widgets,.num_dapm_widgets=ARRAY_SIZE(widgets),.dapm_routes=routes,.num_dapm_routes=ARRAY_SIZE(routes),.endianness=1,
+--- a/sound/soc/qcom/apq8096.c
++++ b/sound/soc/qcom/apq8096.c
+@@ -125,10 +125,10 @@
+ 	struct snd_interval *rate = hw_param_interval(p, SNDRV_PCM_HW_PARAM_RATE);
+ 	struct snd_interval *ch = hw_param_interval(p, SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(p, SNDRV_PCM_HW_PARAM_FORMAT);
+-	rate->min = rate->max = 48000;
++	rate->min = rate->max = 192000;
+ 	ch->min = ch->max = 2;
+ 	snd_mask_none(fmt);
+-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
+ 	return 0;
+ }
+ 
+@@ -150,9 +150,9 @@
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	int ret;
+ 	ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0),
+-			Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT, 1536000, 0);
++			Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT, 12288000, 0);
+ 	if (!ret)
+-		dev_info(rtd->card->dev, "H918 ESS secondary MI2S BCLK 1536000 Hz\n");
++		dev_info(rtd->card->dev, "H918 ESS secondary MI2S BCLK 12288000 Hz (192kHz, 24-bit PCM, 32-bit slots)\n");
+ 	return ret;
+ }
+ 

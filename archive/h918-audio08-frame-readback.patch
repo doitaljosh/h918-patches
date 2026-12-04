@@ -1,0 +1,35 @@
+diff --git a/sound/soc/codecs/wsa881x.c b/sound/soc/codecs/wsa881x.c
+index c5f7ec7..04d55b7 100644
+--- a/sound/soc/codecs/wsa881x.c
++++ b/sound/soc/codecs/wsa881x.c
+@@ -1263,16 +1263,24 @@ static int wsa881x_tasha_check_port(struct wsa881x_priv *wsa)
+ 	struct sdw_slave *slave = wsa->slave;
+ 	unsigned int bank = slave->bus->params.curr_bank;
+ 	unsigned int off = bank ? 0x10 : 0;
+-	int en, si, offset, frame;
++	int en, si, offset;
+ 
++	/* Tasha uses broadcast SCP_FRAMECTRL writes for bank switching.
++	 * The master verifies its active bank separately. Unicast reads of
++	 * SCP_FRAMECTRL fail on the H918 WSA881x (AUDIO07), so validate the
++	 * implemented slave data-port registers instead.
++	 */
+ 	en = sdw_read(slave, SDW_DPN_CHANNELEN_B0(1) + off);
++	if (en < 0)
++		return en;
+ 	si = sdw_read(slave, SDW_DPN_SAMPLECTRL1_B0(1) + off);
++	if (si < 0)
++		return si;
+ 	offset = sdw_read(slave, SDW_DPN_OFFSETCTRL1_B0(1) + off);
+-	frame = sdw_read(slave, bank ? SDW_SCP_FRAMECTRL_B1 : SDW_SCP_FRAMECTRL_B0);
+-	dev_info(wsa->dev, "Tasha slave bank %u: en=%#x si=%#x offset=%#x frame=%#x\n",
+-		 bank, en, si, offset, frame);
+-	if (en < 0 || si < 0 || offset < 0 || frame < 0)
+-		return -EIO;
++	if (offset < 0)
++		return offset;
++	dev_info(wsa->dev, "Tasha slave bank %u: en=%#x si=%#x offset=%#x\n",
++		 bank, en, si, offset);
+ 	if (en != 1 || si != 7 || offset != 1)
+ 		return -EIO;
+ 	return 0;

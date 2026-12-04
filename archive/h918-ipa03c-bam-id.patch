@@ -1,0 +1,122 @@
+diff --git a/drivers/net/ipa/h918_ipa_diag.c b/drivers/net/ipa/h918_ipa_diag.c
+index 5c03085..25686ce 100644
+--- a/drivers/net/ipa/h918_ipa_diag.c
++++ b/drivers/net/ipa/h918_ipa_diag.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Temporary H918 IPA03A/IPA03B resource and read-only diagnostic. */
++/* Temporary H918 IPA03A/IPA03B/IPA03C resource and read-only diagnostic. */
++#include <linux/bits.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+@@ -22,6 +23,15 @@
+ #define IPA25_SHARED_MEM_SIZE 0x50
+ #define IPA25_REQUIRED_SRAM 0x1fc0
+ 
++/* OEM msm_sps_4k layout: sps/bam.c, EE0 only. */
++#define IPA25_BAM_OFFSET 0x4000
++#define IPA25_BAM_REVISION 0x1000
++#define IPA25_BAM_NUM_PIPES 0x1008
++#define IPA25_BAM_CTRL 0x0
++#define IPA25_BAM_EE0_IRQ_MASK 0x3004
++#define IPA25_BAM_EE0_PIPE_ATTR 0x300c
++#define IPA25_BAM_AP_PIPES 0x3c /* OEM AP endpoints 2-5 */
++
+ static bool vote;
+ module_param(vote, bool, 0400);
+ MODULE_PARM_DESC(vote, "Explicitly test temporary clock and interconnect votes");
+@@ -30,6 +40,44 @@ static bool identify;
+ module_param(identify, bool, 0400);
+ MODULE_PARM_DESC(identify, "Read IPA identification registers (requires vote=1)");
+ 
++static bool bam;
++module_param(bam, bool, 0400);
++MODULE_PARM_DESC(bam, "Read IPA BAM identification and EE0 attributes (requires vote=1 identify=1)");
++
++static int h918_bam_identify(struct device *dev, void __iomem *base)
++{
++	u32 rev, raw_pipes, ctrl, attr, irq_mask, pipes, ees;
++
++	dev_info(dev, "IPA03C: reading 4K-layout BAM identification at 0x684000\n");
++	rev = readl(base + IPA25_BAM_REVISION);
++	raw_pipes = readl(base + IPA25_BAM_NUM_PIPES);
++	dev_info(dev, "IPA03C: BAM_REVISION=0x%08x BAM_NUM_PIPES=0x%08x\n",
++		 rev, raw_pipes);
++	pipes = raw_pipes & 0xff;
++	ees = (rev >> 8) & 0xf;
++	if (rev == U32_MAX || raw_pipes == U32_MAX || !(rev & 0xff) ||
++	    !ees || pipes < 6 || pipes > 31)
++		return dev_err_probe(dev, -EIO, "IPA03C invalid BAM identification\n");
++
++	dev_info(dev, "IPA03C: revision=0x%02x pipes=%u execution-environments=%u secured=%u command-descriptors=%u address-width-field=%u\n",
++		 rev & 0xff, pipes, ees, !!(rev & BIT(16)),
++		 !!(rev & BIT(23)), (raw_pipes >> 14) & 3);
++	ctrl = readl(base + IPA25_BAM_CTRL);
++	attr = readl(base + IPA25_BAM_EE0_PIPE_ATTR);
++	irq_mask = readl(base + IPA25_BAM_EE0_IRQ_MASK);
++	dev_info(dev, "IPA03C: BAM_CTRL=0x%08x EE0_PIPE_ATTR=0x%08x EE0_IRQ_MASK=0x%08x\n",
++		 ctrl, attr, irq_mask);
++	if (ctrl == U32_MAX || attr == U32_MAX || irq_mask == U32_MAX)
++		return dev_err_probe(dev, -EIO, "IPA03C invalid BAM control/EE0 readback\n");
++	dev_info(dev, "IPA03C: global-enable=%u EE0-enable=%u EE0-pipes=0x%08x AP-expected=0x%08x AP-visible=0x%08x\n",
++		 !!(ctrl & BIT(1)), !!(attr & BIT(31)), attr & 0x7fffffff,
++		 IPA25_BAM_AP_PIPES, attr & IPA25_BAM_AP_PIPES);
++	if ((attr & IPA25_BAM_AP_PIPES) != IPA25_BAM_AP_PIPES)
++		dev_warn(dev, "IPA03C: not all OEM AP endpoint bits visible; do not assume pipe ownership\n");
++	dev_info(dev, "IPA03C: PASS BAM identification readable; no register writes or pipe access\n");
++	return 0;
++}
++
+ static int h918_ipa_identify(struct device *dev, void __iomem *base)
+ {
+ 	u32 hw, version, cfg, shared, total, restricted;
+@@ -66,7 +114,7 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct icc_path *memory, *imem;
+ 	struct resource *res;
+-	void __iomem *id_base = NULL;
++	void __iomem *id_base = NULL, *bam_base = NULL;
+ 	struct clk *core;
+ 	unsigned long old_rate, rate;
+ 	int ret, cleanup;
+@@ -78,6 +126,8 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	if (!res || res->start != 0x680000 || resource_size(res) != 0x4effc)
+ 		return dev_err_probe(dev, -EINVAL, "unexpected IPA resource\n");
+ 
++	if (bam && (!identify || !vote))
++		return dev_err_probe(dev, -EINVAL, "bam requires vote=1 identify=1\n");
+ 	if (identify && !vote)
+ 		return dev_err_probe(dev, -EINVAL, "identify requires vote=1\n");
+ 	if (identify) {
+@@ -95,6 +145,21 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, PTR_ERR(id_base), "IPA03B register mapping\n");
+ 	}
+ 
++	if (bam) {
++		struct resource bam_res = {
++			.start = res->start + IPA25_BAM_OFFSET,
++			.end = res->start + IPA25_BAM_OFFSET + IPA25_BAM_EE0_PIPE_ATTR + 3,
++			.flags = IORESOURCE_MEM,
++			.name = "h918-ipa-bam-identification",
++		};
++
++		if (bam_res.end > res->end)
++			return -EINVAL;
++		bam_base = devm_ioremap_resource(dev, &bam_res);
++		if (IS_ERR(bam_base))
++			return dev_err_probe(dev, PTR_ERR(bam_base), "IPA03C BAM register mapping\n");
++	}
++
+ 	core = devm_clk_get(dev, "core");
+ 	if (IS_ERR(core))
+ 		return dev_err_probe(dev, PTR_ERR(core), "IPA core clock lookup\n");
+@@ -147,6 +212,8 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	msleep(250);
+ 	if (identify)
+ 		ret = h918_ipa_identify(dev, id_base);
++	if (!ret && bam)
++		ret = h918_bam_identify(dev, bam_base);
+ 	clk_disable_unprepare(core);
+ 
+ clear_imem:

@@ -1,0 +1,787 @@
+diff --git a/drivers/net/ipa/Kconfig b/drivers/net/ipa/Kconfig
+index 6321bba..e1514e8 100644
+--- a/drivers/net/ipa/Kconfig
++++ b/drivers/net/ipa/Kconfig
+@@ -27,6 +27,6 @@ config QCOM_IPA_H918_DIAG
+ 	depends on QCOM_IPA && OF && COMMON_CLK && QCOM_BAM_DMA && REMOTEPROC && m
+ 	help
+ 	  Manually loaded resource and DMA transport bring-up for the LG H918.
+-	  Optional DMA test uses the AP command pipe; no packet interface or
+-	  modem QMI initialization is performed. Not a production IPA driver.
++	  Includes an opt-in boot-lifetime experimental IPA2 QMI and MAP
++	  datapath. No automatic probing or subsystem restart support.
+ 	  Say N unless developing IPA 2.5 support.
+diff --git a/drivers/net/ipa/h918_ipa25_init.h b/drivers/net/ipa/h918_ipa25_init.h
+index f039453..bec7952 100644
+--- a/drivers/net/ipa/h918_ipa25_init.h
++++ b/drivers/net/ipa/h918_ipa25_init.h
+@@ -25,7 +25,7 @@ struct ipa25_init_buf {
+ 	__le64 table_cmd;
+ 	struct ipa25_mem_cmd mem_cmd;
+ 	__le32 source[256];
+-	__le32 empty_rule;
++	__le32 empty_rule __aligned(128);
+ 	u8 tx[IPA25_PKT_LEN];
+ 	u8 rx[IPA25_RX_LEN];
+ };
+diff --git a/drivers/net/ipa/h918_ipa25_live.h b/drivers/net/ipa/h918_ipa25_live.h
+new file mode 100644
+index 0000000..cce1222
+--- /dev/null
++++ b/drivers/net/ipa/h918_ipa25_live.h
+@@ -0,0 +1,658 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Experimental, boot-lifetime H918 IPA 2.5 QMI and QMAP datapath.
++ * Start with MPSS offline. No SSR, suspend, hot-unbind or module unload.
++ * Keep all coherent rule/descriptor storage alive until reboot.
++ */
++#ifndef H918_IPA25_LIVE_H
++#define H918_IPA25_LIVE_H
++#include <linux/if_arp.h>
++#include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/qrtr.h>
++#include <linux/skbuff.h>
++#include <linux/workqueue.h>
++#include <linux/if_ether.h>
++
++#define IPA25_LIVE_SVC 0x31
++#define IPA25_LIVE_RX_SLOTS 16
++#define IPA25_LIVE_BUFSZ 4096
++#define IPA25_LIVE_MTU 1500
++
++struct ipa25_live;
++struct ipa25_rx_slot {
++	struct ipa25_live *live;
++	struct work_struct work;
++	struct dma_chan *chan;
++	void *data;
++	dma_addr_t phys;
++	bool wan;
++	struct dmaengine_result result;
++};
++
++struct ipa25_live {
++	struct device *dev, *dma_dev;
++	void __iomem *core;
++	struct dma_chan *chans[4];
++	struct ipa25_init_buf *tables;
++	dma_addr_t table_phys;
++	void *pool;
++	dma_addr_t pool_phys;
++	__le32 *rule_mem;
++	dma_addr_t rule_phys;
++	struct ipa25_rx_slot rx[IPA25_LIVE_RX_SLOTS];
++	struct net_device *net;
++	struct workqueue_struct *rx_wq;
++	struct work_struct tx_work, init_work;
++	struct delayed_work uc_work;
++	struct sk_buff *tx_skb;
++	struct ipa25_completion tx_done;
++	struct qmi_handle client, server;
++	struct mutex qmi_lock;
++	struct sockaddr_qrtr modem, peer;
++	bool client_up, server_up, discovered, initialized, registered, indicated;
++	bool uc_ready, modem_complete, modem_pending, failed, ready;
++	u8 initial_uc_response;
++};
++
++/* No retry in this revision: the modem may own table entries after INIT.
++ * Preserve all DMA allocations; never attempt SSR over uncertain state.
++ */
++static void ipa25_live_fail(struct ipa25_live *s, const char *reason)
++{
++	WRITE_ONCE(s->failed, true);
++	WRITE_ONCE(s->ready, false);
++	if (s->net) {
++		netif_carrier_off(s->net);
++		netif_stop_queue(s->net);
++	}
++	dev_err(s->dev, "IPA06: FAILED: %s; reboot before retry\n", reason);
++}
++
++/* Plain MAP v1 framing: byte0 flags/pad, byte1 mux, BE16 payload length.
++ * Length includes padding. Accept complete aggregates, including commands.
++ */
++static bool ipa25_map_valid(const u8 *p, unsigned int n)
++{
++	while (n) {
++		unsigned int len;
++
++		if (n < 4 || (p[0] & BIT(6)))
++			return false;
++		len = ((unsigned int)p[2] << 8) | p[3];
++		if (!len || len > n - 4 || (p[0] & 0x3f) > len)
++			return false;
++		p += 4 + len;
++		n -= 4 + len;
++	}
++	return true;
++}
++
++static int ipa25_live_rx_submit(struct ipa25_rx_slot *r);
++
++static void ipa25_live_rx_work(struct work_struct *work)
++{
++	struct ipa25_rx_slot *r = container_of(work, struct ipa25_rx_slot, work);
++	struct ipa25_live *s = r->live;
++	unsigned int n;
++	struct sk_buff *skb;
++
++	if (READ_ONCE(s->failed))
++		return;
++	if (r->result.result != DMA_TRANS_NOERROR ||
++	    r->result.residue > IPA25_LIVE_BUFSZ) {
++		ipa25_live_fail(s, "RX DMA error");
++		return;
++	}
++	dma_rmb();
++	n = IPA25_LIVE_BUFSZ - r->result.residue;
++	if (r->wan && n && READ_ONCE(s->ready) && netif_running(s->net)) {
++		if (ipa25_map_valid(r->data, n)) {
++			skb = netdev_alloc_skb(s->net, n);
++			if (skb) {
++				skb_put_data(skb, r->data, n);
++				skb->protocol = htons(ETH_P_MAP);
++				skb->dev = s->net;
++				s->net->stats.rx_packets++;
++				s->net->stats.rx_bytes += n;
++				netif_rx(skb);
++			} else {
++				s->net->stats.rx_dropped++;
++			}
++		} else {
++			s->net->stats.rx_errors++;
++			dev_warn_ratelimited(s->dev, "IPA06: non-MAP WAN RX length=%u\n", n);
++		}
++	} else if (n) {
++		/* LAN exceptions and pre-handshake WAN packets are drained only. */
++		dev_dbg(s->dev, "IPA06: drained %s RX %u bytes\n", r->wan ? "WAN" : "LAN", n);
++	}
++	if (!READ_ONCE(s->failed) && ipa25_live_rx_submit(r))
++		ipa25_live_fail(s, "RX refill failed");
++}
++
++static void ipa25_live_rx_done(void *arg, const struct dmaengine_result *res)
++{
++	struct ipa25_rx_slot *r = arg;
++
++	if (res)
++		r->result = *res;
++	else
++		r->result.result = DMA_TRANS_ABORTED;
++	queue_work(r->live->rx_wq, &r->work);
++}
++
++static int ipa25_live_rx_submit(struct ipa25_rx_slot *r)
++{
++	struct dma_async_tx_descriptor *d;
++	struct scatterlist sg;
++	int ret;
++
++	sg_init_table(&sg, 1);
++	sg_dma_address(&sg) = r->phys;
++	sg_dma_len(&sg) = IPA25_LIVE_BUFSZ;
++	d = dmaengine_prep_slave_sg(r->chan, &sg, 1, DMA_DEV_TO_MEM,
++				     DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++	if (!d)
++		return -ENOMEM;
++	d->callback_result = ipa25_live_rx_done;
++	d->callback_param = r;
++	ret = dma_submit_error(dmaengine_submit(d));
++	if (ret)
++		return ret;
++	dma_wmb();
++	dma_async_issue_pending(r->chan);
++	return 0;
++}
++
++/* One in-flight TX packet; the worker can sleep. Coherent storage and
++ * callback state have boot lifetime even on timeout. No unsafe DMA teardown.
++ */
++static void ipa25_live_tx_work(struct work_struct *work)
++{
++	struct ipa25_live *s = container_of(work, struct ipa25_live, tx_work);
++	struct sk_buff *skb = xchg(&s->tx_skb, NULL);
++	struct dma_async_tx_descriptor *d;
++	struct scatterlist sg;
++	unsigned int n;
++	int ret;
++
++	if (!skb)
++		return;
++	n = skb->len;
++	if (!READ_ONCE(s->ready) || READ_ONCE(s->failed) ||
++	    skb_copy_bits(skb, 0, s->pool, n) || !ipa25_map_valid(s->pool, n))
++		goto drop;
++	init_completion(&s->tx_done.done);
++	s->tx_done.result = DMA_TRANS_ABORTED;
++	s->tx_done.residue = 0;
++	sg_init_table(&sg, 1);
++	sg_dma_address(&sg) = s->pool_phys;
++	sg_dma_len(&sg) = n;
++	d = dmaengine_prep_slave_sg(s->chans[2], &sg, 1, DMA_MEM_TO_DEV,
++				     DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++	if (!d)
++		goto drop;
++	d->callback_result = ipa25_complete;
++	d->callback_param = &s->tx_done;
++	ret = dma_submit_error(dmaengine_submit(d));
++	if (ret)
++		goto drop;
++	dma_wmb();
++	dma_async_issue_pending(s->chans[2]);
++	if (!wait_for_completion_timeout(&s->tx_done.done, msecs_to_jiffies(2000)) ||
++	    s->tx_done.result != DMA_TRANS_NOERROR || s->tx_done.residue) {
++		ipa25_live_fail(s, "TX DMA incomplete");
++		goto drop;
++	}
++	dmaengine_synchronize(s->chans[2]);
++	s->net->stats.tx_packets++;
++	s->net->stats.tx_bytes += n;
++	goto done;
++drop:
++	s->net->stats.tx_dropped++;
++done:
++	dev_kfree_skb_any(skb);
++	if (READ_ONCE(s->ready) && !READ_ONCE(s->failed) && netif_running(s->net))
++		netif_wake_queue(s->net);
++}
++
++static int ipa25_live_open(struct net_device *net)
++{
++	struct ipa25_live *s = *(struct ipa25_live **)netdev_priv(net);
++
++	if (!READ_ONCE(s->ready) || READ_ONCE(s->failed))
++		return -ENOLINK;
++	netif_start_queue(net);
++	return 0;
++}
++
++static int ipa25_live_stop(struct net_device *net)
++{
++	struct ipa25_live *s = *(struct ipa25_live **)netdev_priv(net);
++
++	netif_stop_queue(net);
++	flush_work(&s->tx_work);
++	return 0;
++}
++
++static netdev_tx_t ipa25_live_xmit(struct sk_buff *skb, struct net_device *net)
++{
++	struct ipa25_live *s = *(struct ipa25_live **)netdev_priv(net);
++
++	if (skb->protocol != htons(ETH_P_MAP) || !skb->len ||
++	    skb->len > IPA25_LIVE_BUFSZ || !READ_ONCE(s->ready) || READ_ONCE(s->failed)) {
++		net->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	netif_stop_queue(net);
++	if (cmpxchg(&s->tx_skb, NULL, skb))
++		return NETDEV_TX_BUSY;
++	schedule_work(&s->tx_work);
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops ipa25_live_netops = {
++	.ndo_open = ipa25_live_open,
++	.ndo_stop = ipa25_live_stop,
++	.ndo_start_xmit = ipa25_live_xmit,
++};
++
++static void ipa25_live_netsetup(struct net_device *net)
++{
++	net->netdev_ops = &ipa25_live_netops;
++	net->type = ARPHRD_RAWIP;
++	net->hard_header_len = 0;
++	net->min_header_len = ETH_HLEN;
++	net->addr_len = 0;
++	net->min_mtu = ETH_MIN_MTU;
++	net->max_mtu = net->mtu = IPA25_LIVE_MTU;
++	net->tx_queue_len = 100;
++	net->flags &= ~(IFF_BROADCAST | IFF_MULTICAST);
++	net->needed_headroom = 4;
++}
++
++/* OEM IPA2 handshake: INIT_DRIVER success plus registration of the
++ * indication. The newer 0x35 request is accepted only if status is success.
++ * The uC completion is separately observed before bringing carrier up.
++ */
++static void ipa25_live_ready_locked(struct ipa25_live *s)
++{
++	struct ipa_init_complete_ind ind = { };
++	int ret;
++
++	if (READ_ONCE(s->failed) || !s->initialized || !s->registered)
++		return;
++	if (!s->indicated) {
++		ret = qmi_send_indication(&s->server, &s->peer, IPA_QMI_INIT_COMPLETE,
++					  IPA_QMI_INIT_COMPLETE_IND_SZ, ipa_init_complete_ind_ei, &ind);
++		if (ret < 0) {
++			ipa25_live_fail(s, "INIT_COMPLETE indication failed");
++			return;
++		}
++		s->indicated = true;
++		dev_info(s->dev, "IPA06: QMI INIT_COMPLETE indication sent\n");
++	}
++	if (s->uc_ready && (!s->modem_pending || s->modem_complete) &&
++	    !READ_ONCE(s->ready) && !READ_ONCE(s->failed)) {
++		WRITE_ONCE(s->ready, true);
++		netif_carrier_on(s->net);
++		if (netif_running(s->net))
++			netif_wake_queue(s->net);
++		dev_info(s->dev, "IPA06: READY: QMI and uC initialized, %s MAP datapath enabled\n", s->net->name);
++	}
++}
++
++static void ipa25_live_register(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
++			       struct qmi_txn *txn, const void *decoded)
++{
++	struct ipa25_live *s = container_of(qmi, struct ipa25_live, server);
++	struct ipa_indication_register_rsp rsp = { };
++	int ret;
++
++	if (sq->sq_node != 0 || READ_ONCE(s->failed)) {
++		rsp.rsp.result = QMI_RESULT_FAILURE_V01;
++		rsp.rsp.error = QMI_ERR_INCOMPATIBLE_STATE_V01;
++	}
++	ret = qmi_send_response(qmi, sq, txn, IPA_QMI_INDICATION_REGISTER,
++				 IPA_QMI_INDICATION_REGISTER_RSP_SZ, ipa_indication_register_rsp_ei, &rsp);
++	mutex_lock(&s->qmi_lock);
++	if (!rsp.rsp.result && ret >= 0) {
++		s->peer = *sq;
++		s->registered = true;
++		dev_info(s->dev, "IPA06: modem INDICATION_REGISTER from %u:%u\n", sq->sq_node, sq->sq_port);
++		ipa25_live_ready_locked(s);
++	}
++	mutex_unlock(&s->qmi_lock);
++}
++
++static void ipa25_live_uc_qmi(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
++			     struct qmi_txn *txn, const void *decoded)
++{
++	struct ipa25_live *s = container_of(qmi, struct ipa25_live, server);
++	const struct ipa_driver_init_complete_req *req = decoded;
++	struct ipa_driver_init_complete_rsp rsp = { };
++	int ret;
++
++	if (sq->sq_node != 0 || req->status > 1 || READ_ONCE(s->failed)) {
++		rsp.rsp.result = QMI_RESULT_FAILURE_V01;
++		rsp.rsp.error = QMI_ERR_INCOMPATIBLE_STATE_V01;
++	}
++	ret = qmi_send_response(qmi, sq, txn, IPA_QMI_DRIVER_INIT_COMPLETE,
++				 IPA_QMI_DRIVER_INIT_COMPLETE_RSP_SZ, ipa_driver_init_complete_rsp_ei, &rsp);
++	mutex_lock(&s->qmi_lock);
++	if (!rsp.rsp.result && ret >= 0) {
++		/* The modem completion request reports its own driver/uC state.
++		 * Accept the legacy boolean/status encodings 0 and 1, as the
++		 * upstream handler treats receipt of this message as completion.
++		 */
++		s->modem_complete = true;
++		s->uc_ready = true;
++		dev_info(s->dev, "IPA06: modem DRIVER_INIT_COMPLETE status=%u (modem-reported uC ready)\n", req->status);
++		ipa25_live_ready_locked(s);
++	}
++	mutex_unlock(&s->qmi_lock);
++}
++
++static const struct qmi_msg_handler ipa25_live_handlers[] = {
++	{ .type = QMI_REQUEST, .msg_id = IPA_QMI_INDICATION_REGISTER,
++	  .ei = ipa_indication_register_req_ei, .decoded_size = sizeof(struct ipa_indication_register_req),
++	  .fn = ipa25_live_register },
++	{ .type = QMI_REQUEST, .msg_id = IPA_QMI_DRIVER_INIT_COMPLETE,
++	  .ei = ipa_driver_init_complete_req_ei, .decoded_size = sizeof(struct ipa_driver_init_complete_req),
++	  .fn = ipa25_live_uc_qmi },
++	{ }
++};
++
++static void ipa25_live_init_work(struct work_struct *work)
++{
++	struct ipa25_live *s = container_of(work, struct ipa25_live, init_work);
++	struct ipa_init_modem_driver_req req;
++	struct ipa_init_modem_driver_rsp rsp = { };
++	struct qmi_txn txn;
++	struct sockaddr_qrtr modem;
++	int ret;
++
++	mutex_lock(&s->qmi_lock);
++	modem = s->modem;
++	mutex_unlock(&s->qmi_lock);
++	if (READ_ONCE(s->failed))
++		return;
++	ipa25_init_request(&req);
++	/* OEM first boot: omit is_ssr_bootup, modem loads uC. */
++	ret = qmi_txn_init(&s->client, &txn, ipa_init_modem_driver_rsp_ei, &rsp);
++	if (ret < 0)
++		goto fail;
++	ret = qmi_send_request(&s->client, &modem, &txn, IPA_QMI_INIT_DRIVER,
++			       IPA_QMI_INIT_DRIVER_REQ_SZ, ipa_init_modem_driver_req_ei, &req);
++	if (ret < 0) {
++		qmi_txn_cancel(&txn);
++		goto fail;
++	}
++	dev_info(s->dev, "IPA06: INIT_DRIVER sent to %u:%u\n", modem.sq_node, modem.sq_port);
++	ret = qmi_txn_wait(&txn, msecs_to_jiffies(60000));
++	if (ret < 0)
++		goto fail;
++	dev_info(s->dev, "IPA06: INIT_DRIVER response result=%u error=%u modem-ctrl=%u/%u default=%u/%u pending=%u/%u\n",
++		 rsp.rsp.result, rsp.rsp.error, rsp.ctrl_comm_dest_end_pt_valid, rsp.ctrl_comm_dest_end_pt,
++		 rsp.default_end_pt_valid, rsp.default_end_pt, rsp.modem_driver_init_pending_valid, rsp.modem_driver_init_pending);
++	if (rsp.rsp.result != QMI_RESULT_SUCCESS_V01) {
++		ipa25_live_fail(s, "modem rejected INIT_DRIVER");
++		return;
++	}
++	mutex_lock(&s->qmi_lock);
++	s->initialized = true;
++	s->modem_pending = rsp.modem_driver_init_pending_valid && rsp.modem_driver_init_pending;
++	ipa25_live_ready_locked(s);
++	mutex_unlock(&s->qmi_lock);
++	return;
++fail:
++	dev_err(s->dev, "IPA06: INIT_DRIVER transaction error=%d\n", ret);
++	ipa25_live_fail(s, "INIT_DRIVER transaction failed");
++}
++
++static int ipa25_live_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
++{
++	struct ipa25_live *s = container_of(qmi, struct ipa25_live, client);
++	int ret = 0;
++
++	if (svc->node != 0)
++		return -ENODEV;
++	mutex_lock(&s->qmi_lock);
++	if (s->discovered || READ_ONCE(s->failed)) {
++		ret = -EBUSY;
++	} else {
++		s->discovered = true;
++		s->modem.sq_family = AF_QIPCRTR;
++		s->modem.sq_node = svc->node;
++		s->modem.sq_port = svc->port;
++		schedule_work(&s->init_work);
++	}
++	mutex_unlock(&s->qmi_lock);
++	return ret;
++}
++
++static void ipa25_live_del_server(struct qmi_handle *qmi, struct qmi_service *svc)
++{
++	struct ipa25_live *s = container_of(qmi, struct ipa25_live, client);
++
++	if (svc->node == 0)
++		ipa25_live_fail(s, "modem IPA service disappeared (SSR unsupported)");
++}
++
++static void ipa25_live_bye(struct qmi_handle *qmi, unsigned int node)
++{
++	struct ipa25_live *s = container_of(qmi, struct ipa25_live, server);
++
++	if (node == 0 && READ_ONCE(s->discovered))
++		ipa25_live_fail(s, "modem QRTR node disappeared");
++}
++
++static const struct qmi_ops ipa25_live_client_ops = {
++	.new_server = ipa25_live_new_server,
++	.del_server = ipa25_live_del_server,
++};
++static const struct qmi_ops ipa25_live_server_ops = {
++	.bye = ipa25_live_bye,
++};
++
++/* Read OEM uC mailbox responseOp (offset 8) rather than clear global IRQs.
++ * No uC commands are sent in this revision. Keep power voted throughout.
++ */
++static void ipa25_live_uc_work(struct work_struct *work)
++{
++	struct ipa25_live *s = container_of(to_delayed_work(work), struct ipa25_live, uc_work);
++	void __iomem *uc = s->core + IPA25_SRAM_DIRECT;
++	u8 response, event;
++
++	if (READ_ONCE(s->failed))
++		return;
++	response = readl(uc + 8) & 0xff;
++	event = readl(uc + 16) & 0xff;
++	mutex_lock(&s->qmi_lock);
++	if (response == 1 && s->initial_uc_response != 1 && !s->uc_ready) {
++		s->uc_ready = true;
++		dev_info(s->dev, "IPA06: uC INIT_COMPLETED response=%u interface=%#x event=%#x\n",
++			 response, readl(uc + 0x24) & 0xffff, event);
++		ipa25_live_ready_locked(s);
++	}
++	mutex_unlock(&s->qmi_lock);
++	if (!READ_ONCE(s->ready))
++		schedule_delayed_work(&s->uc_work, msecs_to_jiffies(250));
++}
++
++/* OEM endpoint configuration for non-checksummed, non-aggregated MAP.
++ * Do not touch any modem pipe. Embedded modem filters are not emulated.
++ */
++static void ipa25_live_endpoints(struct ipa25_live *s)
++{
++	static const u16 rx_regs[] = { 0xc0, 0x170, 0x1c0, 0x220, 0x320, 0x3c0, 0x420, 0x4c0 };
++	static const u16 tx_regs[] = { 0xc0, 0x120, 0x170, 0x1c0, 0x270, 0x2c0, 0x320, 0x370, 0x470, 0x4c0 };
++	unsigned int i, p;
++	void __iomem *core = s->core;
++
++	for (p = 2; p <= 5; p += 3) {
++		for (i = 0; i < ARRAY_SIZE(rx_regs); i++)
++			writel(0, core + rx_regs[i] + 4 * p);
++		/* LAN exception header, WAN MAP length and mux fields. */
++		if (p == 2) {
++			writel(2, core + 0x170 + 4 * p);
++			writel(BIT(1) | (2 << 10), core + 0x1c0 + 4 * p);
++		}
++		if (p == 5) {
++			writel(4 | BIT(6) | BIT(7) | BIT(19) | (2 << 20), core + 0x170 + 4 * p);
++			writel(BIT(1) | BIT(3), core + 0x1c0 + 4 * p);
++			writel(0xff000000, core + 0x220 + 4 * p);
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(tx_regs); i++)
++		writel(0, core + tx_regs[i] + 4 * 4);
++	/* IPA_BASIC with QMAP header, no checksum/deaggregation offload. */
++	writel(4 | BIT(6), core + 0x170 + 4 * 4);
++	writel(2 << 4, core + 0x2c0 + 4 * 4);
++	writel(7, core + 0x370 + 4 * 4);
++	/* Default route exceptions to LAN, not to a modem-owned pipe. */
++	writel((2 << 1) | BIT(6) | (2 << 17), core + 0x44);
++	for (p = 2; p <= 5; p++)
++		writel(0, core + 0x70 + p * 4);
++	readl(core + 0x70 + 5 * 4);
++}
++
++/* Called with MPSS locked offline and AP pipes acquired. Caller pins
++ * module and holds all clock/interconnect/provider resources until reboot,
++ * including on partial initialization failure. Never advertise QMI until
++ * the real tables and DMA receive buffers have been installed.
++ */
++/* Install the OEM system-memory exception header and AP default route.
++ * The v2.5 catch-all rule has OFFSET_MEQ32_0, zero offset/mask/value,
++ * destination LAN2, system header at offset zero, then zero terminator.
++ * Route index 7 is AP-owned; preserve modem indices 0..6.
++ */
++static int ipa25_live_default_route(struct ipa25_live *s)
++{
++	struct ipa25_init_buf *buf = s->tables;
++	void __iomem *sram = s->core + IPA25_SRAM_DIRECT;
++	u32 rule = lower_32_bits(s->rule_phys + 128);
++	bool uncertain;
++	int ret;
++
++	memset(s->rule_mem, 0, PAGE_SIZE);
++	s->rule_mem[128 / 4] = cpu_to_le32(BIT(2) | (2 << 16) | BIT(21));
++	buf->table_cmd = cpu_to_le64(lower_32_bits(s->rule_phys));
++	ret = ipa25_submit_command(s->dev, s->chans[1], s->table_phys, 10, &uncertain);
++	if (ret)
++		return ret;
++	dma_wmb();
++	writel(rule, sram + IPA25_V4_RT + 7 * 4);
++	writel(rule, sram + IPA25_V6_RT + 7 * 4);
++	if (readl(sram + IPA25_V4_RT + 7 * 4) != rule ||
++	    readl(sram + IPA25_V6_RT + 7 * 4) != rule)
++		return -EIO;
++	dev_info(s->dev, "IPA06: AP default routes index 7 and system exception header installed\n");
++	return 0;
++}
++
++static int ipa25_live_prepare(struct device *dev, void __iomem *core,
++			      struct dma_chan **chans)
++{
++	struct ipa25_live *s;
++	unsigned int i;
++	int ret;
++
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->dev = dev;
++	s->dma_dev = dmaengine_get_dma_device(chans[1]);
++	s->core = core;
++	memcpy(s->chans, chans, sizeof(s->chans));
++	mutex_init(&s->qmi_lock);
++	INIT_WORK(&s->tx_work, ipa25_live_tx_work);
++	INIT_WORK(&s->init_work, ipa25_live_init_work);
++	INIT_DELAYED_WORK(&s->uc_work, ipa25_live_uc_work);
++	s->rx_wq = alloc_ordered_workqueue("h918_ipa_rx", WQ_MEM_RECLAIM);
++	if (!s->rx_wq)
++		return -ENOMEM;
++	s->tables = dma_alloc_coherent(s->dma_dev, sizeof(*s->tables), &s->table_phys, GFP_KERNEL);
++	s->pool = dma_alloc_coherent(s->dma_dev, (1 + IPA25_LIVE_RX_SLOTS) * IPA25_LIVE_BUFSZ,
++				     &s->pool_phys, GFP_KERNEL);
++	s->rule_mem = dma_alloc_coherent(s->dma_dev, PAGE_SIZE, &s->rule_phys, GFP_KERNEL);
++	if (!s->tables || !s->pool || !s->rule_mem ||
++	    upper_32_bits(s->rule_phys + PAGE_SIZE - 1) ||
++	    upper_32_bits(s->table_phys + sizeof(*s->tables) - 1) ||
++	    upper_32_bits(s->pool_phys + (1 + IPA25_LIVE_RX_SLOTS) * IPA25_LIVE_BUFSZ - 1))
++		return -ENOMEM;
++	memset(s->tables, 0, sizeof(*s->tables));
++	memset(s->pool, 0, (1 + IPA25_LIVE_RX_SLOTS) * IPA25_LIVE_BUFSZ);
++	ret = ipa25_init_tables(dev, core, chans[1], s->tables, s->table_phys);
++	if (ret)
++		goto fail;
++	/* OEM modem SRAM is initialized separately, before handing it to MPSS. */
++	for (i = IPA25_MODEM_MEM; i < IPA25_MODEM_MEM + IPA25_MODEM_SIZE; i += 4)
++		writel(0, core + IPA25_SRAM_DIRECT + i);
++	for (i = IPA25_MODEM_MEM; i < IPA25_MODEM_MEM + IPA25_MODEM_SIZE; i += 4)
++		if (readl(core + IPA25_SRAM_DIRECT + i)) {
++			ret = -EIO;
++			goto fail;
++		}
++	if (readl(core + IPA25_SRAM_DIRECT + 0x1fbc) != 0xdeadbeef) {
++		ret = -EIO;
++		goto fail;
++	}
++	ret = ipa25_live_default_route(s);
++	if (ret)
++		goto fail;
++	ipa25_live_endpoints(s);
++	s->initial_uc_response = readl(core + IPA25_SRAM_DIRECT + 8) & 0xff;
++	dev_info(dev, "IPA06: initial uC response opcode=%#x\n", s->initial_uc_response);
++	s->net = alloc_netdev(sizeof(struct ipa25_live *), "rmnet_ipa%d", NET_NAME_UNKNOWN, ipa25_live_netsetup);
++	if (!s->net) {
++		ret = -ENOMEM;
++		goto fail;
++	}
++	*(struct ipa25_live **)netdev_priv(s->net) = s;
++	SET_NETDEV_DEV(s->net, dev);
++	netif_carrier_off(s->net);
++	ret = register_netdev(s->net);
++	if (ret) {
++		free_netdev(s->net);
++		s->net = NULL;
++		goto fail;
++	}
++	for (i = 0; i < IPA25_LIVE_RX_SLOTS; i++) {
++		struct ipa25_rx_slot *r = &s->rx[i];
++
++		r->live = s;
++		r->wan = i >= IPA25_LIVE_RX_SLOTS / 2;
++		r->chan = chans[r->wan ? 3 : 0];
++		r->data = s->pool + (i + 1) * IPA25_LIVE_BUFSZ;
++		r->phys = s->pool_phys + (i + 1) * IPA25_LIVE_BUFSZ;
++		INIT_WORK(&r->work, ipa25_live_rx_work);
++		ret = ipa25_live_rx_submit(r);
++		if (ret)
++			goto fail;
++	}
++	/* Allow BAM tasklets to publish descriptors before QMI service exposure. */
++	msleep(30);
++	ret = qmi_handle_init(&s->client, IPA_QMI_CLIENT_MAX_RCV_SZ, &ipa25_live_client_ops, NULL);
++	if (ret)
++		goto fail;
++	s->client_up = true;
++	ret = qmi_handle_init(&s->server, 4096, &ipa25_live_server_ops, ipa25_live_handlers);
++	if (ret)
++		goto fail;
++	s->server_up = true;
++	ret = qmi_add_server(&s->server, IPA25_LIVE_SVC, 1, 1);
++	if (ret)
++		goto fail;
++	ret = qmi_add_lookup(&s->client, IPA25_LIVE_SVC, 1, 2);
++	if (ret)
++		goto fail;
++	schedule_delayed_work(&s->uc_work, msecs_to_jiffies(250));
++	dev_info(dev, "IPA06: ARMED: persistent tables, LAN/WAN RX buffers, %s carrier-off, QMI service 49:1:1; start MPSS now\n", s->net->name);
++	return 0;
++fail:
++	ipa25_live_fail(s, "persistent initialization failed");
++	return ret;
++}
++#endif
+diff --git a/drivers/net/ipa/h918_ipa25_transport.h b/drivers/net/ipa/h918_ipa25_transport.h
+index 6f9b0c7..dcfd7db 100644
+--- a/drivers/net/ipa/h918_ipa25_transport.h
++++ b/drivers/net/ipa/h918_ipa25_transport.h
+@@ -244,6 +244,7 @@ retain:
+ }
+ 
+ #include "h918_ipa25_init.h"
++#include "h918_ipa25_live.h"
+ 
+ /* Create the remote-controlled DMA controller only after parent votes are
+  * live. Request all four AP channels; only the command pipe is programmed
+@@ -251,7 +252,7 @@ retain:
+  */
+ static int ipa25_transport_test(struct device *dev, void __iomem *core,
+ 				bool prepare_core, bool write_test,
+-				bool init_tables, bool packet_test)
++				bool init_tables, bool packet_test, bool live, bool *keep)
+ {
+ 	static const char * const names[] = { "lan-rx", "cmd-tx", "wan-tx", "wan-rx" };
+ 	struct dma_chan *chans[ARRAY_SIZE(names)] = {};
+@@ -321,6 +322,18 @@ static int ipa25_transport_test(struct device *dev, void __iomem *core,
+ 		}
+ 		dev_info(dev, "IPA04: temporary OEM core enable/BCR accepted (no global reset)\n");
+ 	}
++	if (live) {
++		/* Keep even partially initialized state resident; QMI must not
++		 * run if the preparation fails. Reboot before retrying.
++		 */
++		ret = ipa25_live_prepare(dev, core, chans);
++		*keep = true;
++		if (ret)
++			dev_err(dev, "IPA06: persistent preparation error=%d; NOT ARMED; reboot before MPSS startup\n", ret);
++		of_node_put(endpoints);
++		ret = 0;
++		goto unlock;
++	}
+ 	ret = ipa25_test_sram(dev, core, chans[1], write_test);
+ 	if (!ret && init_tables)
+ 		ret = ipa25_offline_init(dev, core, chans, packet_test);
+diff --git a/drivers/net/ipa/h918_ipa_diag.c b/drivers/net/ipa/h918_ipa_diag.c
+index 6bdc73b..8d3bf04 100644
+--- a/drivers/net/ipa/h918_ipa_diag.c
++++ b/drivers/net/ipa/h918_ipa_diag.c
+@@ -42,6 +42,8 @@ static bool bam;
+ module_param(bam, bool, 0400);
+ MODULE_PARM_DESC(bam, "Read IPA BAM identification and EE0 attributes (requires vote=1 identify=1)");
+ 
++/* Private copy of the upstream message codec; ipa.ko does not export it. */
++#include "ipa_qmi_msg.c"
+ #include "h918_ipa25_transport.h"
+ 
+ static bool transport;
+@@ -64,6 +66,10 @@ static bool packet_test;
+ module_param(packet_test, bool, 0400);
+ MODULE_PARM_DESC(packet_test, "Offline AP packet DMA loopback (requires init_tables)");
+ 
++static bool live;
++module_param(live, bool, 0400);
++MODULE_PARM_DESC(live, "Experimental persistent QMI and MAP datapath; MPSS offline, reboot to unload");
++
+ static int h918_bam_identify(struct device *dev, void __iomem *base)
+ {
+ 	u32 rev, raw_pipes, ctrl, attr, irq_mask, pipes, ees;
+@@ -138,6 +144,7 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	struct clk *core;
+ 	unsigned long old_rate, rate;
+ 	int ret, cleanup;
++	bool keep = false;
+ 
+ 	if (!of_machine_is_compatible("lg,h918"))
+ 		return -ENODEV;
+@@ -146,6 +153,8 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 	if (!res || res->start != 0x6c0000 || resource_size(res) != 0xeffc)
+ 		return dev_err_probe(dev, -EINVAL, "unexpected IPA core resource\n");
+ 
++	if (live && (!init_tables || !prepare_core || !transport || !bam || !identify || !vote || write_test || packet_test))
++		return -EINVAL;
+ 	if (packet_test && !init_tables)
+ 		return -EINVAL;
+ 	if ((write_test || init_tables) && !prepare_core)
+@@ -226,7 +235,14 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 		ret = h918_bam_identify(dev, bam_base);
+ 	if (!ret && transport)
+ 		ret = ipa25_transport_test(dev, id_base, prepare_core, write_test,
+-					   init_tables, packet_test);
++					   init_tables, packet_test, live, &keep);
++	if (keep) {
++		/* A live modem may retain DMA addresses indefinitely. Pin this
++		 * bring-up driver until reboot; retain power and child provider.
++		 */
++		__module_get(THIS_MODULE);
++		return 0;
++	}
+ 	clk_disable_unprepare(core);
+ 
+ clear_imem:

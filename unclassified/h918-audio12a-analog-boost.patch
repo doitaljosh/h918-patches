@@ -1,0 +1,95 @@
+--- a/sound/soc/codecs/wsa881x.c
++++ b/sound/soc/codecs/wsa881x.c
+@@ -1150,6 +1150,27 @@
+ 	gpiod_set_value_cansleep(wsa->sd_n, 1);
+ }
+ 
++/* AUDIO12 smart boost: retain OEM voltage/current presets and OCP. */
++static int wsa881x_tasha_boost(struct wsa881x_priv *wsa, bool enable)
++{
++	int ret, val;
++
++	ret = regmap_write_bits(wsa->regmap, WSA881X_BOOST_EN_CTL,
++				WSA881X_BOOST_EN_MASK,
++				enable ? WSA881X_BOOST_EN : 0);
++	if (ret < 0)
++		return ret;
++	usleep_range(1500, 1510);
++	val = sdw_read(wsa->slave, WSA881X_BOOST_EN_CTL);
++	if (val < 0)
++		return val;
++	dev_info(wsa->dev, "Tasha AUDIO12 boost %s: reg=%#x\n",
++		 enable ? "on" : "off", val);
++	if (!!(val & WSA881X_BOOST_EN_MASK) != enable)
++		return -EIO;
++	return 0;
++}
++
+ static int wsa881x_tasha_stop(struct wsa881x_priv *wsa)
+ {
+ 	struct sdw_stream_runtime *stream = wsa->tasha_stream;
+@@ -1160,6 +1181,16 @@
+ 	if (err < 0) {
+ 		ret = err;
+ 		wsa881x_tasha_fail(wsa, err);
++	}
++	if (!wsa->tasha_failed && wsa->hw_init &&
++	    (wsa->slave->status == SDW_SLAVE_ATTACHED ||
++	     wsa->slave->status == SDW_SLAVE_ALERT)) {
++		err = wsa881x_tasha_boost(wsa, false);
++		if (err < 0) {
++			if (!ret)
++				ret = err;
++			wsa881x_tasha_fail(wsa, err);
++		}
+ 	}
+ 	if (!stream)
+ 		return ret;
+@@ -1316,6 +1347,8 @@
+ 
+ 	if (event == SND_SOC_DAPM_PRE_PMD) {
+ 		ret = regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0);
++		if (!ret)
++			ret = wsa881x_tasha_boost(wsa, false);
+ 		if (ret < 0)
+ 			wsa881x_tasha_fail(wsa, ret);
+ 		return ret;
+@@ -1329,12 +1362,9 @@
+ 	if (ret < 0)
+ 		goto fail;
+ 
+-	/* DAC-only qualification: no smart boost/compander/VI sense, minimum
+-	 * PA gain, and retain overcurrent protection. Not a calibrated profile.
++	/* Enable OCP and retain register-controlled minimum PA gain.
++	 * Compander and VI feedback remain off pending calibration.
+ 	 */
+-	ret = regmap_write_bits(rm, WSA881X_BOOST_EN_CTL, WSA881X_BOOST_EN_MASK, 0);
+-	if (ret < 0)
+-		goto fail;
+ 	ret = regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, WSA881X_SPKR_OCP_MASK, WSA881X_SPKR_OCP_EN);
+ 	if (ret < 0)
+ 		goto fail;
+@@ -1343,6 +1373,9 @@
+ 		goto fail;
+ 	ret = regmap_update_bits(rm, WSA881X_SPKR_DRV_GAIN, WSA881X_SPKR_PAG_GAIN_MASK | WSA881X_PA_GAIN_SEL_MASK,
+ 				 (G_0DB << 4) | WSA881X_PA_GAIN_SEL_REG);
++	if (ret < 0)
++		goto fail;
++	ret = wsa881x_tasha_boost(wsa, true);
+ 	if (ret < 0)
+ 		goto fail;
+ 	usleep_range(1000, 1100);
+@@ -1364,9 +1397,12 @@
+ 		}
+ 	}
+ 	wsa881x_tasha_dump_pa(wsa);
+-	dev_info(wsa->dev, "Tasha speaker PA enabled at minimum gain, boost off\n");
++	dev_info(wsa->dev, "Tasha AUDIO12 speaker PA enabled at minimum gain, boost on\n");
+ 	return 0;
+ fail:
++	/* Best effort cleanup; the existing fail path asserts shutdown GPIO. */
++	regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0);
++	wsa881x_tasha_boost(wsa, false);
+ 	wsa881x_tasha_fail(wsa, ret);
+ 	return ret;
+ }

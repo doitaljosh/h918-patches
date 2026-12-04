@@ -1,0 +1,151 @@
+--- a/sound/soc/codecs/es9218-h918.c
++++ b/sound/soc/codecs/es9218-h918.c
+@@ -18,7 +18,7 @@
+  struct gpio_desc *power, *reset, *mode;
+  struct mutex lock;
+  unsigned int vol[2];
+- bool active, powered, pumps, hifi;
++ bool active, powered, pumps, hifi, bypass;
+ };
+ /* Register addresses and sequencing from LG's ES9218 rev-B driver. */
+ struct step { u8 reg, val, ms; };
+@@ -64,7 +64,7 @@
+  gpiod_set_value_cansleep(e->mode,0);
+  msleep(10);
+  gpiod_set_value_cansleep(e->power,0);
+- e->active=e->powered=e->pumps=e->hifi=false;
++ e->active=e->powered=e->pumps=e->hifi=e->bypass=false;
+ }
+ static int charge_start(struct ess *e)
+ {
+@@ -113,11 +113,14 @@
+  if (ret) dev_err(e->dev,"ES9218 shutdown I2C error: %d\n",ret);
+  return ret;
+ }
+-static int start_locked(struct ess *e)
++/* Cold OFF -> low-power bypass. Called with e->lock held.
++ * LG Rev-B chargepump_start ends with GPIO2 high and RESETb low.
++ */
++static int power_to_lpb_locked(struct ess *e)
+ {
+  unsigned int id;
+  int ret;
+- if (e->active) return 0;
++ if (e->powered) return -EBUSY;
+  gpiod_set_value_cansleep(e->mode,0);
+  gpiod_set_value_cansleep(e->power,1);
+  e->powered=true;
+@@ -128,7 +131,21 @@
+  if (ret) goto fail;
+  dev_info(e->dev,"ES9218 CHIPSTATUS=%#x\n",id);
+  if ((id & 0xf8)!=0xc8) { ret=-ENODEV; goto fail; }
+- ret=charge_start(e); if (ret) goto fail;
++ ret=charge_start(e);
++ if (ret) goto fail;
++ return 0;
++fail:
++ stop_locked(e);
++ return ret;
++}
++
++static int start_locked(struct ess *e)
++{
++ int ret;
++ if (e->bypass) return -EBUSY;
++ if (e->active) return 0;
++ ret=power_to_lpb_locked(e);
++ if (ret) return ret;
+  gpiod_set_value_cansleep(e->reset,0);
+  usleep_range(1000,1500);
+  ret=RUN(e,pcm_init); if (ret) goto fail;
+@@ -151,7 +168,37 @@
+  struct ess *e=snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+  int ret;
+  mutex_lock(&e->lock);
+- ret=event==SND_SOC_DAPM_POST_PMU ? start_locked(e) : stop_locked(e);
++ if (event == SND_SOC_DAPM_POST_PMU)
++  ret=start_locked(e);
++ else
++  ret=e->hifi ? stop_locked(e) : 0;
++ mutex_unlock(&e->lock);
++ return ret;
++}
++/* LPB supply is sequenced before Tasha headphone PA power-up and
++ * released after the analog path powers down. Never switch GPIO2 live
++ * between conflicting digital and analog streams.
++ */
++static int bypass_event(struct snd_soc_dapm_widget *w,struct snd_kcontrol *k,int event)
++{
++ struct ess *e=snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
++ int ret=0;
++ mutex_lock(&e->lock);
++ if (event == SND_SOC_DAPM_PRE_PMU) {
++  if (e->hifi || e->active) {
++   ret=-EBUSY;
++  } else if (!e->bypass) {
++   ret=power_to_lpb_locked(e);
++   if (!ret) {
++    e->bypass=true;
++    dev_info(e->dev,"ES9218 LPB active: RESETb low, GPIO2 high\n");
++   }
++  }
++ } else if (event == SND_SOC_DAPM_POST_PMD && e->bypass) {
++  ret=stop_locked(e);
++  if (!ret) dev_info(e->dev,"ES9218 LPB off\n");
++ }
++ if (ret) dev_err(e->dev,"ES9218 LPB event %d failed: %d\n",event,ret);
+  mutex_unlock(&e->lock);
+  return ret;
+ }
+@@ -185,8 +232,20 @@
+ static const struct snd_soc_dapm_widget widgets[]={
+  SND_SOC_DAPM_DAC_E("ES9218 DAC","ES9218 Playback",SND_SOC_NOPM,0,0,dac_event,SND_SOC_DAPM_POST_PMU|SND_SOC_DAPM_PRE_PMD),
+  SND_SOC_DAPM_OUTPUT("ES9218 HPOUT"),
+-};
+-static const struct snd_soc_dapm_route routes[]={ {"ES9218 HPOUT",NULL,"ES9218 DAC"} };
++ SND_SOC_DAPM_INPUT("ES9218 AUXL"),
++ SND_SOC_DAPM_INPUT("ES9218 AUXR"),
++ SND_SOC_DAPM_SUPPLY("ES9218 LPB Power",SND_SOC_NOPM,0,0,
++                     bypass_event,SND_SOC_DAPM_PRE_PMU|SND_SOC_DAPM_POST_PMD),
++ SND_SOC_DAPM_PGA("ES9218 Analog Bypass",SND_SOC_NOPM,0,0,NULL,0),
++ SND_SOC_DAPM_OUTPUT("ES9218 LPB OUT"),
++};
++static const struct snd_soc_dapm_route routes[]={
++ {"ES9218 HPOUT",NULL,"ES9218 DAC"},
++ {"ES9218 Analog Bypass",NULL,"ES9218 AUXL"},
++ {"ES9218 Analog Bypass",NULL,"ES9218 AUXR"},
++ {"ES9218 Analog Bypass",NULL,"ES9218 LPB Power"},
++ {"ES9218 LPB OUT",NULL,"ES9218 Analog Bypass"},
++};
+ static int ess_params(struct snd_pcm_substream *s,struct snd_pcm_hw_params *p,struct snd_soc_dai *d)
+ {
+  return params_rate(p)==192000 && params_channels(p)==2 && params_format(p)==SNDRV_PCM_FORMAT_S24_LE ? 0:-EINVAL;
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -829,19 +829,24 @@
+ 	compatible = "qcom,apq8096-sndcard";
+ 	model = "LG-H918";
+ 	aux-devs = <&h918_wsa>;
+-	pin-switches = "Internal Speaker", "HiFi Headphones";
++	pin-switches = "Internal Speaker", "HiFi Headphones",
++		       "Bypass Headphones";
+ 	/* Physical microphone endpoints complete the DAPM signal paths. */
+ 	widgets = "Microphone", "Internal Mic 1",
+ 		  "Microphone", "Internal Mic 2",
+ 		  "Microphone", "Internal Mic 3",
+ 		  "Speaker", "Internal Speaker",
+-		  "Headphone", "HiFi Headphones";
++		  "Headphone", "HiFi Headphones",
++		  "Headphone", "Bypass Headphones";
+ 
+ 	/* Elsa microphone supplies, gated by the active capture path. */
+ 	audio-routing = "RX_BIAS", "MCLK",
+ 			"WSA Input", "SPK1 OUT",
+ 			"Internal Speaker", "WSA Speaker",
+ 			"HiFi Headphones", "ES9218 HPOUT",
++			"ES9218 AUXL", "HPHL",
++			"ES9218 AUXR", "HPHR",
++			"Bypass Headphones", "ES9218 LPB OUT",
+ 			"DMIC0", "Internal Mic 1",
+ 			"DMIC2", "Internal Mic 2",
+ 			"DMIC4", "Internal Mic 3",

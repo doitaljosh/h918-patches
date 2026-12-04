@@ -1,0 +1,305 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -1059,3 +1059,56 @@
+ 		};
+ 	};
+ };
++
++/* USBC02: opt-in ANX7688 identification; no VBUS or role control. */
++
++&rpm_requests {
++	regulators {
++		h918_anx_avdd33: l22 {
++			regulator-name = "h918_anx_avdd33";
++			regulator-min-microvolt = <3300000>;
++			regulator-max-microvolt = <3300000>;
++		};
++		h918_anx_avdd10: l27 {
++			regulator-name = "h918_anx_avdd10";
++			regulator-min-microvolt = <1000000>;
++			regulator-max-microvolt = <1000000>;
++		};
++	};
++};
++
++&tlmm {
++	h918_anx_cdet: h918-anx-cdet-state {
++		pins = "gpio131";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-bus-hold;
++	};
++	h918_anx_alert: h918-anx-alert-state {
++		pins = "gpio46";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++	h918_anx_outputs: h918-anx-output-state {
++		pins = "gpio16", "gpio130";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++};
++
++&blsp1_i2c6 {
++	usb-c-controller@28 {
++		compatible = "lge,h918-anx7688-diagnostic";
++		reg = <0x28>;
++		avdd10-supply = <&h918_anx_avdd10>;
++		avdd33-supply = <&h918_anx_avdd33>;
++		enable-gpios = <&tlmm 130 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&tlmm 16 GPIO_ACTIVE_LOW>;
++		cable-detect-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
++		alert-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&h918_anx_cdet &h918_anx_alert &h918_anx_outputs>;
++	};
++};
+diff --git a/drivers/usb/misc/Kconfig b/drivers/usb/misc/Kconfig
+--- a/drivers/usb/misc/Kconfig
++++ b/drivers/usb/misc/Kconfig
+@@ -359,3 +359,11 @@
+ 	  during hub start-up configuration stage. It is must to enable this
+ 	  option on AMD Kria KR260 Robotics Starter Kit as this hub is
+ 	  connected to USB-SD converter which mounts the root filesystem.
++
++config USB_H918_ANX7688_DIAG
++	tristate "LG H918 ANX7688 diagnostic driver"
++	depends on I2C && GPIOLIB && REGULATOR
++	help
++	  Explicitly triggered power and identification test for the LG V20.
++	  Does not change USB roles, source VBUS or program firmware.
++
+diff --git a/drivers/usb/misc/Makefile b/drivers/usb/misc/Makefile
+--- a/drivers/usb/misc/Makefile
++++ b/drivers/usb/misc/Makefile
+@@ -35,3 +35,4 @@
+ obj-$(CONFIG_USB_LINK_LAYER_TEST)	+= lvstest.o
+ obj-$(CONFIG_BRCM_USB_PINMAP)		+= brcmstb-usb-pinmap.o
+ obj-$(CONFIG_USB_ONBOARD_DEV)		+= onboard_usb_dev.o
++obj-$(CONFIG_USB_H918_ANX7688_DIAG) += h918-anx7688-diag.o
+diff --git a/drivers/usb/misc/h918-anx7688-diag.c b/drivers/usb/misc/h918-anx7688-diag.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/usb/misc/h918-anx7688-diag.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* H918 USBC02: bounded, explicitly triggered ANX7688 communication test.
++ * Register definitions and sequencing: LG vendor anx7688_mi1.h/core.c.
++ * No firmware writes, VBUS boost, VCONN, role changes or PD policy.
++ */
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++struct h918_anx {
++	struct i2c_client *client;
++	struct gpio_desc *enable, *reset, *cdet, *alert;
++	struct regulator *avdd10, *avdd33;
++	struct mutex lock;
++	bool on10, on33;
++};
++
++static int anx_off(struct h918_anx *a)
++{
++	int ret = 0, err;
++
++	gpiod_set_value_cansleep(a->enable, 0);
++	usleep_range(2000, 3000);
++	gpiod_set_value_cansleep(a->reset, 1);
++	usleep_range(2000, 3000);
++	if (a->on33) {
++		err = regulator_disable(a->avdd33);
++		if (!err)
++			a->on33 = false;
++		else
++			ret = err;
++	}
++	if (a->on10 && !a->on33) {
++		err = regulator_disable(a->avdd10);
++		if (!err)
++			a->on10 = false;
++		else if (!ret)
++			ret = err;
++	}
++	return ret;
++}
++
++static int anx_on(struct h918_anx *a)
++{
++	int ret;
++
++	if (a->on10 || a->on33)
++		return -EBUSY;
++	ret = regulator_enable(a->avdd10);
++	if (ret)
++		return ret;
++	a->on10 = true;
++	ret = regulator_enable(a->avdd33);
++	if (ret)
++		return ret;
++	a->on33 = true;
++	msleep(10);
++	gpiod_set_value_cansleep(a->enable, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(a->reset, 0);
++	msleep(10);
++	return 0;
++}
++
++static ssize_t qualify_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	struct i2c_client *c = a->client;
++	int ret, err, i, b1, b9, hi, lo, vid, pid, rev, fw;
++	bool ready = false;
++	static const u8 regs[] = { 0x12, 0x15, 0x16, 0x1a, 0x27, 0x29, 0x2a, 0x40, 0x47, 0x48 };
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	mutex_lock(&a->lock);
++	dev_info(dev, "USBC02 start: cdet=%d alert=%d (raw levels)\n",
++		 gpiod_get_raw_value_cansleep(a->cdet),
++		 gpiod_get_raw_value_cansleep(a->alert));
++	ret = anx_on(a);
++	if (ret)
++		goto out;
++	dev_info(dev, "USBC02 rails: AVDD10=%d uV AVDD33=%d uV\n",
++		 regulator_get_voltage(a->avdd10), regulator_get_voltage(a->avdd33));
++	for (i = 0; i < 20; i++) {
++		b1 = i2c_smbus_read_byte_data(c, 0x12);
++		b9 = i2c_smbus_read_byte_data(c, 0x1a);
++		hi = i2c_smbus_read_byte_data(c, 0x15);
++		lo = i2c_smbus_read_byte_data(c, 0x16);
++		dev_info(dev, "USBC02 boot[%d] debug1=%d debug9=%d fw_hi=%d fw_lo=%d\n", i, b1, b9, hi, lo);
++		if (hi >= 0 && lo >= 0 && (hi || lo)) {
++			fw = (hi << 8) | lo;
++			if (fw >= 0x0211)
++				ready = b1 >= 0 && (b1 & 1);
++			else
++				ready = b9 >= 0 && (b9 & 3) == 3;
++			if (ready)
++				break;
++		}
++		msleep(50);
++	}
++	vid = i2c_smbus_read_word_data(c, 0x00);
++	pid = i2c_smbus_read_word_data(c, 0x02);
++	rev = i2c_smbus_read_byte_data(c, 0x04);
++	hi = i2c_smbus_read_byte_data(c, 0x15);
++	lo = i2c_smbus_read_byte_data(c, 0x16);
++	if (vid < 0 || pid < 0 || rev < 0 || hi < 0 || lo < 0) {
++		dev_err(dev, "USBC02 ID read failed: vid=%d pid=%d rev=%d fw=%d/%d\n", vid, pid, rev, hi, lo);
++		ret = -EIO;
++		goto out;
++	}
++	dev_info(dev, "USBC02 VID=%04x PID=%04x HWREV=%02x FW=%04x ready=%d\n", vid, pid, rev, (hi << 8) | lo, ready);
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		err = i2c_smbus_read_byte_data(c, regs[i]);
++		if (err < 0)
++			dev_warn(dev, "USBC02 reg %02x error %d\n", regs[i], err);
++		else
++			dev_info(dev, "USBC02 reg %02x = %02x\n", regs[i], err);
++	}
++	dev_info(dev, "USBC02 active cdet=%d alert=%d (raw levels)\n",
++		 gpiod_get_raw_value_cansleep(a->cdet), gpiod_get_raw_value_cansleep(a->alert));
++	ret = ready ? 0 : -ETIMEDOUT;
++out:
++	err = anx_off(a);
++	if (err) {
++		dev_err(dev, "USBC02 power-down failed: %d\n", err);
++		if (!ret)
++			ret = err;
++	}
++	dev_info(dev, "USBC02 complete ret=%d rails-held=%d/%d\n", ret, a->on10, a->on33);
++	mutex_unlock(&a->lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(qualify);
++
++static ssize_t cable_levels_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct h918_anx *a = dev_get_drvdata(dev);
++	return sysfs_emit(buf, "cdet=%d alert=%d\n", gpiod_get_raw_value_cansleep(a->cdet), gpiod_get_raw_value_cansleep(a->alert));
++}
++static DEVICE_ATTR_RO(cable_levels);
++
++static struct attribute *anx_attrs[] = {
++	&dev_attr_qualify.attr, &dev_attr_cable_levels.attr, NULL,
++};
++ATTRIBUTE_GROUPS(anx);
++
++static int h918_anx_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct h918_anx *a;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA))
++		return -EOPNOTSUPP;
++	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
++	if (!a)
++		return -ENOMEM;
++	a->client = client;
++	mutex_init(&a->lock);
++	a->avdd10 = devm_regulator_get(dev, "avdd10");
++	if (IS_ERR(a->avdd10))
++		return dev_err_probe(dev, PTR_ERR(a->avdd10), "AVDD10\n");
++	a->avdd33 = devm_regulator_get(dev, "avdd33");
++	if (IS_ERR(a->avdd33))
++		return dev_err_probe(dev, PTR_ERR(a->avdd33), "AVDD33\n");
++	ret = regulator_set_voltage(a->avdd10, 1000000, 1000000);
++	if (ret)
++		return dev_err_probe(dev, ret, "AVDD10 1.0V request\n");
++	ret = regulator_set_voltage(a->avdd33, 3300000, 3300000);
++	if (ret)
++		return dev_err_probe(dev, ret, "AVDD33 3.3V request\n");
++	a->enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(a->enable))
++		return dev_err_probe(dev, PTR_ERR(a->enable), "enable GPIO\n");
++	a->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(a->reset))
++		return dev_err_probe(dev, PTR_ERR(a->reset), "reset GPIO\n");
++	a->cdet = devm_gpiod_get(dev, "cable-detect", GPIOD_IN);
++	if (IS_ERR(a->cdet))
++		return dev_err_probe(dev, PTR_ERR(a->cdet), "cable GPIO\n");
++	a->alert = devm_gpiod_get(dev, "alert", GPIOD_IN);
++	if (IS_ERR(a->alert))
++		return dev_err_probe(dev, PTR_ERR(a->alert), "alert GPIO\n");
++	i2c_set_clientdata(client, a);
++	dev_info(dev, "USBC02 diagnostic bound; rails off; qualify is manual only\n");
++	return 0;
++}
++
++static void h918_anx_remove(struct i2c_client *client)
++{
++	struct h918_anx *a = i2c_get_clientdata(client);
++	int ret;
++	mutex_lock(&a->lock);
++	ret = anx_off(a);
++	if (ret)
++		dev_err(&client->dev, "USBC02 remove power-down failed: %d\n", ret);
++	mutex_unlock(&a->lock);
++}
++
++static const struct of_device_id anx_of_match[] = {
++	{ .compatible = "lge,h918-anx7688-diagnostic" }, { }
++};
++MODULE_DEVICE_TABLE(of, anx_of_match);
++static struct i2c_driver anx_driver = {
++	.driver = { .name = "h918-anx7688-diag", .of_match_table = anx_of_match, .dev_groups = anx_groups },
++	.probe = h918_anx_probe,
++	.remove = h918_anx_remove,
++};
++module_i2c_driver(anx_driver);
++MODULE_DESCRIPTION("LG H918 ANX7688 USBC02 qualification driver");
++MODULE_LICENSE("GPL");

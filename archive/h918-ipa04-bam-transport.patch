@@ -1,0 +1,838 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index 95e2db6..bab566f 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -745,19 +745,39 @@
+     };
+ };
+ 
+-/* IPA03A: temporary diagnostic consumer, no production IPA binding yet.
+- * Qualcomm MSM8996 v3 downstream describes IPA at 0x680000 (0x4effc)
+- * and its overlapping BAM aperture at 0x684000 (0x26934). Keep a single
+- * resource for now; the diagnostic does not map it or request IRQs.
++/* IPA04: IPA core and remote-owned BAM have disjoint MMIO resources.
++ * The non-simple-bus IPA node's BAM child is populated by the IPA driver
++ * only while its validated clock and interconnect votes are held.
+  */
+ &soc {
+-	ipa_diag: ipa@680000 {
++	ipa_diag: ipa@6c0000 {
+ 		compatible = "lge,h918-ipa-diagnostic";
+-		reg = <0x00680000 0x4effc>;
++		reg = <0x006c0000 0xeffc>;
+ 		clocks = <&rpmcc RPM_SMD_IPA_CLK>;
+ 		clock-names = "core";
++		lge,mpss = <&mss_pil>;
+ 		interconnects = <&a2noc MASTER_IPA &bimc SLAVE_EBI_CH0>,
+ 				<&a2noc MASTER_IPA &snoc SLAVE_IMEM>;
+ 		interconnect-names = "memory", "imem";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		ipa_bam: dma-controller@684000 {
++			compatible = "lge,h918-ipa-bam", "qcom,bam-v1.7.0";
++			reg = <0x00684000 0x26934>;
++			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&rpmcc RPM_SMD_IPA_CLK>;
++			clock-names = "bam_clk";
++			#dma-cells = <1>;
++			qcom,ee = <0>;
++			qcom,controlled-remotely;
++		};
++
++		dma-endpoints {
++			dmas = <&ipa_bam 2>, <&ipa_bam 3>,
++			       <&ipa_bam 4>, <&ipa_bam 5>;
++			dma-names = "lan-rx", "cmd-tx", "wan-tx", "wan-rx";
++		};
+ 	};
+ };
+diff --git a/drivers/dma/qcom/bam_dma.c b/drivers/dma/qcom/bam_dma.c
+index 841e4c8..18db6bf 100644
+--- a/drivers/dma/qcom/bam_dma.c
++++ b/drivers/dma/qcom/bam_dma.c
+@@ -61,6 +61,11 @@ struct bam_desc_hw {
+ #define DESC_FLAG_CMD BIT(11)
+ #define DESC_FLAG_IMM BIT(8)
+ 
++/* IPA v2.5: AP command, LAN and WAN pipes only. */
++#define H918_IPA_PIPES GENMASK(5, 2)
++#define H918_IPA_CMD_PIPE 3
++#define H918_BAM_EE0_ATTR 0x300c
++
+ struct bam_async_desc {
+ 	struct virt_dma_desc vd;
+ 
+@@ -421,6 +426,8 @@ struct bam_device {
+ 	u32 ee;
+ 	bool controlled_remotely;
+ 	bool powered_remotely;
++	bool h918_ipa;
++	spinlock_t irq_mask_lock;
+ 	u32 active_channels;
+ 
+ 	const struct reg_offset_data *layout;
+@@ -540,9 +547,11 @@ static void bam_chan_init_hw(struct bam_chan *bchan,
+ 			bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
+ 
+ 	/* unmask the specific pipe and EE combo */
+-	val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+-	val |= BIT(bchan->id);
+-	writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++	scoped_guard(spinlock, &bdev->irq_mask_lock) {
++		val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++		val |= BIT(bchan->id);
++		writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++	}
+ 
+ 	/* don't allow cpu to reorder the channel enable done below */
+ 	wmb();
+@@ -575,6 +584,29 @@ static int bam_alloc_chan(struct dma_chan *chan)
+ 	if (bchan->fifo_virt)
+ 		return 0;
+ 
++	if (bdev->h918_ipa) {
++		u32 ctrl, mask, attr;
++		int ret;
++
++		if (!(BIT(bchan->id) & H918_IPA_PIPES))
++			return -EPERM;
++		ret = pm_runtime_resume_and_get(bdev->dev);
++		if (ret < 0)
++			return ret;
++		ctrl = readl(bam_addr(bdev, bchan->id, BAM_P_CTRL));
++		mask = readl(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++		attr = readl(bdev->regs + H918_BAM_EE0_ATTR);
++		pm_runtime_mark_last_busy(bdev->dev);
++		pm_runtime_put_autosuspend(bdev->dev);
++		if (!(attr & BIT(31)) || !(attr & BIT(bchan->id)) ||
++		    (ctrl & P_EN) || (mask & BIT(bchan->id))) {
++			dev_err(bdev->dev, "IPA04: pipe %u not available (ctrl=%#x mask=%#x attr=%#x)\n",
++				bchan->id, ctrl, mask, attr);
++			return -EBUSY;
++		}
++		dev_info(bdev->dev, "IPA04: AP pipe %u idle and visible\n", bchan->id);
++	}
++
+ 	/* allocate FIFO descriptor space, but only if necessary */
+ 	bchan->fifo_virt = dma_alloc_wc(bdev->dev, BAM_DESC_FIFO_SIZE,
+ 					&bchan->fifo_phys, GFP_KERNEL);
+@@ -608,6 +640,9 @@ static void bam_free_chan(struct dma_chan *chan)
+ 	if (ret < 0)
+ 		return;
+ 
++	if (bdev->h918_ipa && !bchan->fifo_virt)
++		goto err;
++
+ 	vchan_free_chan_resources(to_virt_chan(chan));
+ 
+ 	if (!list_empty(&bchan->desc_list)) {
+@@ -615,21 +650,23 @@ static void bam_free_chan(struct dma_chan *chan)
+ 		goto err;
+ 	}
+ 
+-	scoped_guard(spinlock_irqsave, &bchan->vc.lock)
+-		bam_reset_channel(bchan);
++	if (!bdev->h918_ipa || bchan->initialized) {
++		scoped_guard(spinlock_irqsave, &bchan->vc.lock)
++			bam_reset_channel(bchan);
++
++		/* Clear only this pipe's EE mask, never the whole EE. */
++		scoped_guard(spinlock_irqsave, &bdev->irq_mask_lock) {
++			val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++			val &= ~BIT(bchan->id);
++			writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++		}
++		writel_relaxed(0, bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
++	}
+ 
+ 	dma_free_wc(bdev->dev, BAM_DESC_FIFO_SIZE, bchan->fifo_virt,
+ 		    bchan->fifo_phys);
+ 	bchan->fifo_virt = NULL;
+ 
+-	/* mask irq for pipe/channel */
+-	val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+-	val &= ~BIT(bchan->id);
+-	writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+-
+-	/* disable irq */
+-	writel_relaxed(0, bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
+-
+ 	if (--bdev->active_channels == 0 && bdev->powered_remotely) {
+ 		/* s/w reset bam */
+ 		val = readl_relaxed(bam_addr(bdev, 0, BAM_CTRL));
+@@ -691,6 +728,22 @@ static struct dma_async_tx_descriptor *bam_prep_slave_sg(struct dma_chan *chan,
+ 		return NULL;
+ 	}
+ 
++	/* For immediate commands, sg_dma_len is the hardware opcode, not the
++	 * payload size. The IPA client owns the separately allocated payload.
++	 */
++	if (bdev->h918_ipa && (flags & DMA_PREP_IMM_CMD)) {
++		if (bchan->id != H918_IPA_CMD_PIPE || direction != DMA_MEM_TO_DEV ||
++		    (flags & DMA_PREP_CMD) || !sg_len)
++			return NULL;
++		for_each_sg(sgl, sg, sg_len, i)
++			if (!sg_dma_len(sg) || sg_dma_len(sg) > 20 ||
++			    upper_32_bits(sg_dma_address(sg)))
++				return NULL;
++	}
++	if (bdev->h918_ipa &&
++	    ((bchan->id == 2 || bchan->id == 5) != (direction == DMA_DEV_TO_MEM)))
++		return NULL;
++
+ 	/* allocate enough room to accommodate the number of entries */
+ 	num_alloc = sg_nents_for_dma(sgl, sg_len, BAM_FIFO_SIZE);
+ 	async_desc = kzalloc_flex(*async_desc, desc, num_alloc, GFP_NOWAIT);
+@@ -882,6 +935,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 	struct bam_async_desc *async_desc, *tmp;
+ 
+ 	srcs = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_EE));
++	if (bdev->h918_ipa)
++		srcs &= H918_IPA_PIPES;
+ 
+ 	/* return early if no pipe/channel interrupts are present */
+ 	if (!(srcs & P_IRQ))
+@@ -892,6 +947,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 
+ 		if (!(srcs & BIT(i)))
+ 			continue;
++		if (bdev->h918_ipa && !READ_ONCE(bchan->initialized))
++			continue;
+ 
+ 		/* clear pipe irq */
+ 		pipe_stts = readl_relaxed(bam_addr(bdev, i, BAM_P_IRQ_STTS));
+@@ -917,6 +974,9 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 			if (avail < async_desc->xfer_len)
+ 				break;
+ 
++			if (bdev->h918_ipa && (pipe_stts & (P_ERR_EN | BIT(7))))
++				async_desc->vd.tx_result.result =
++					DMA_TRANS_ABORTED;
+ 			bam_account_rx(bchan, async_desc);
+ 
+ 			/* manage FIFO */
+@@ -959,6 +1019,8 @@ static irqreturn_t bam_dma_irq(int irq, void *data)
+ 	int ret;
+ 
+ 	srcs |= process_channel_irqs(bdev);
++	if (bdev->h918_ipa && !srcs)
++		return IRQ_NONE;
+ 
+ 	/* kick off tasklet to start next dma transfer */
+ 	if (srcs & P_IRQ)
+@@ -1222,7 +1284,8 @@ static struct dma_chan *bam_dma_xlate(struct of_phandle_args *dma_spec,
+ 		return NULL;
+ 
+ 	request = dma_spec->args[0];
+-	if (request >= bdev->num_channels)
++	if (request >= bdev->num_channels ||
++	    (bdev->h918_ipa && !(BIT(request) & H918_IPA_PIPES)))
+ 		return NULL;
+ 
+ 	return dma_get_slave_channel(&(bdev->channels[request].vc.chan));
+@@ -1253,6 +1316,24 @@ static int bam_init(struct bam_device *bdev)
+ 		bdev->num_channels = val & BAM_NUM_PIPES_MASK;
+ 	}
+ 
++	if (bdev->h918_ipa) {
++		u32 attr = readl(bdev->regs + H918_BAM_EE0_ATTR);
++		u32 ctrl = readl(bam_addr(bdev, 0, BAM_CTRL));
++		u32 rev = readl(bam_addr(bdev, 0, BAM_REVISION));
++		u32 irqmask = readl(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
++
++		if (!bdev->controlled_remotely || bdev->powered_remotely ||
++		    bdev->ee || bdev->num_channels != 20 || bdev->num_ees != 4 ||
++		    (rev & 0xff) != 0x27 || !(ctrl & BAM_EN) ||
++		    (attr & (BIT(31) | H918_IPA_PIPES)) != (BIT(31) | H918_IPA_PIPES) ||
++		    irqmask) {
++			dev_err(bdev->dev, "IPA04: unexpected or busy remote BAM: rev=%#x ctrl=%#x attr=%#x mask=%#x\n",
++				rev, ctrl, attr, irqmask);
++			return -EBUSY;
++		}
++		dev_info(bdev->dev, "IPA04: remote BAM registered; AP pipes 2-5 only\n");
++	}
++
+ 	/* Reset BAM now if fully controlled locally */
+ 	if (!bdev->controlled_remotely && !bdev->powered_remotely)
+ 		bam_reset(bdev);
+@@ -1274,6 +1355,7 @@ static void bam_channel_init(struct bam_device *bdev, struct bam_chan *bchan,
+ static const struct of_device_id bam_of_match[] = {
+ 	{ .compatible = "qcom,bam-v1.3.0", .data = &bam_v1_3_reg_info },
+ 	{ .compatible = "qcom,bam-v1.4.0", .data = &bam_v1_4_reg_info },
++	{ .compatible = "lge,h918-ipa-bam", .data = &bam_v1_7_reg_info },
+ 	{ .compatible = "qcom,bam-v1.7.0", .data = &bam_v1_7_reg_info },
+ 	{ .compatible = "qcom,bam-v2.0.0", .data = &bam_v2_0_reg_info },
+ 	{}
+@@ -1281,6 +1363,11 @@ static const struct of_device_id bam_of_match[] = {
+ 
+ MODULE_DEVICE_TABLE(of, bam_of_match);
+ 
++static void bam_dma_synchronize(struct dma_chan *chan)
++{
++	vchan_synchronize(&to_bam_chan(chan)->vc);
++}
++
+ static int bam_dma_probe(struct platform_device *pdev)
+ {
+ 	struct bam_device *bdev;
+@@ -1292,6 +1379,14 @@ static int bam_dma_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	bdev->dev = &pdev->dev;
++	spin_lock_init(&bdev->irq_mask_lock);
++	bdev->h918_ipa = of_device_is_compatible(pdev->dev.of_node,
++						 "lge,h918-ipa-bam");
++	if (bdev->h918_ipa) {
++		ret = dma_set_mask_and_coherent(bdev->dev, DMA_BIT_MASK(32));
++		if (ret)
++			return ret;
++	}
+ 
+ 	match = of_match_node(bam_of_match, pdev->dev.of_node);
+ 	if (!match) {
+@@ -1327,6 +1422,8 @@ static int bam_dma_probe(struct platform_device *pdev)
+ 
+ 	if (IS_ERR(bdev->bamclk))
+ 		return PTR_ERR(bdev->bamclk);
++	if (bdev->h918_ipa && (!bdev->bamclk || clk_get_rate(bdev->bamclk) != 200000000))
++		return dev_err_probe(bdev->dev, -EINVAL, "IPA04: consumer must vote 200 MHz first\n");
+ 
+ 	if (!bdev->bamclk) {
+ 		ret = of_property_read_u32(pdev->dev.of_node, "num-channels",
+@@ -1384,6 +1481,8 @@ static int bam_dma_probe(struct platform_device *pdev)
+ 	/* set capabilities */
+ 	dma_cap_zero(bdev->common.cap_mask);
+ 	dma_cap_set(DMA_SLAVE, bdev->common.cap_mask);
++	if (bdev->h918_ipa)
++		dma_cap_set(DMA_PRIVATE, bdev->common.cap_mask);
+ 
+ 	/* initialize dmaengine apis */
+ 	bdev->common.directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
+@@ -1397,6 +1496,8 @@ static int bam_dma_probe(struct platform_device *pdev)
+ 	bdev->common.device_pause = bam_pause;
+ 	bdev->common.device_resume = bam_resume;
+ 	bdev->common.device_terminate_all = bam_dma_terminate_all;
++	if (bdev->h918_ipa)
++		bdev->common.device_synchronize = bam_dma_synchronize;
+ 	bdev->common.device_issue_pending = bam_issue_pending;
+ 	bdev->common.device_tx_status = bam_tx_status;
+ 	bdev->common.dev = bdev->dev;
+@@ -1448,7 +1549,8 @@ static void bam_dma_remove(struct platform_device *pdev)
+ 	dma_async_device_unregister(&bdev->common);
+ 
+ 	/* mask all interrupts for this execution environment */
+-	writel_relaxed(0, bam_addr(bdev, 0,  BAM_IRQ_SRCS_MSK_EE));
++	if (!bdev->h918_ipa)
++		writel_relaxed(0, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+ 
+ 	free_irq(bdev->irq, bdev);
+ 
+@@ -1466,7 +1568,13 @@ static void bam_dma_remove(struct platform_device *pdev)
+ 
+ 	tasklet_kill(&bdev->task);
+ 
+-	clk_disable_unprepare(bdev->bamclk);
++	/* The IPA child has already disabled its clock in force_suspend();
++	 * do not drop the parent's still-active enable reference.
++	 */
++	if (bdev->h918_ipa)
++		clk_unprepare(bdev->bamclk);
++	else
++		clk_disable_unprepare(bdev->bamclk);
+ }
+ 
+ static int __maybe_unused bam_dma_runtime_suspend(struct device *dev)
+diff --git a/drivers/net/ipa/Kconfig b/drivers/net/ipa/Kconfig
+index fe643f7..6321bba 100644
+--- a/drivers/net/ipa/Kconfig
++++ b/drivers/net/ipa/Kconfig
+@@ -24,9 +24,9 @@ config QCOM_IPA
+ 
+ config QCOM_IPA_H918_DIAG
+ 	tristate "LG H918 IPA 2.5 resource diagnostic (experimental)"
+-	depends on QCOM_IPA && OF && COMMON_CLK && m
++	depends on QCOM_IPA && OF && COMMON_CLK && QCOM_BAM_DMA && REMOTEPROC && m
+ 	help
+-	  Manually loaded resource and clock/interconnect diagnostic for the
+-	  LG H918. Does not access IPA registers, request interrupts or DMA,
+-	  or initialize modem packet transport. Not a production IPA driver.
++	  Manually loaded resource and DMA transport bring-up for the LG H918.
++	  Optional DMA test uses the AP command pipe; no packet interface or
++	  modem QMI initialization is performed. Not a production IPA driver.
+ 	  Say N unless developing IPA 2.5 support.
+diff --git a/drivers/net/ipa/h918_ipa25_transport.h b/drivers/net/ipa/h918_ipa25_transport.h
+new file mode 100644
+index 0000000..59f8aea
+--- /dev/null
++++ b/drivers/net/ipa/h918_ipa25_transport.h
+@@ -0,0 +1,347 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* H918 IPA v2.5 DMAengine transport; deliberately not a GSI client. */
++#ifndef H918_IPA25_TRANSPORT_H
++#define H918_IPA25_TRANSPORT_H
++
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
++#include <linux/of_dma.h>
++#include <linux/of_platform.h>
++#include <linux/remoteproc.h>
++#include <linux/scatterlist.h>
++
++#define IPA25_SRAM_DIRECT	0x5000
++#define IPA25_COMP_ENABLE	BIT(0)
++#define IPA25_BCR		0x5b0
++#define IPA25_BCR_VALUE		0x001fff7f
++#define IPA25_DMA_SHARED_MEM	19
++#define IPA25_DMA_FROM_IPA	BIT(16)
++#define IPA25_DMA_SKIP_CLEAR	BIT(17)
++#define IPA25_AP_CTX_OFFSET	0x0710
++#define IPA25_TEST_BYTES	32
++
++/* OEM ipa_hw_defs.h: size/opcode are separate.  The command contains
++ * a 32-bit system address. The BAM descriptor's length contains 19,
++ * NOT sizeof(struct ipa25_mem_cmd).
++ */
++struct ipa25_mem_cmd {
++	__le32 size;
++	__le32 system_addr;
++	__le32 local_flags;
++	__le32 reserved;
++};
++
++struct ipa25_dma_buffer {
++	struct ipa25_mem_cmd cmd;
++	__le32 data[IPA25_TEST_BYTES / sizeof(__le32)];
++};
++
++struct ipa25_completion {
++	struct completion done;
++	enum dmaengine_tx_result result;
++	u32 residue;
++};
++
++static void ipa25_complete(void *arg, const struct dmaengine_result *result)
++{
++	struct ipa25_completion *c = arg;
++
++	c->result = result ? result->result : DMA_TRANS_ABORTED;
++	c->residue = result ? result->residue : 0;
++	complete(&c->done);
++}
++
++/* Common immediate command submission for future header/filter/route setup.
++ * payload is already allocated/mapped by the caller on the BAM DMA device.
++ */
++static int ipa25_submit_command(struct device *dev, struct dma_chan *chan,
++				dma_addr_t payload, u16 opcode, bool *uncertain)
++{
++	struct dma_async_tx_descriptor *tx;
++	struct ipa25_completion c;
++	struct scatterlist sg;
++	dma_cookie_t cookie;
++	int ret;
++
++	*uncertain = false;
++	if (upper_32_bits(payload) || !opcode || opcode > 20)
++		return -EINVAL;
++	init_completion(&c.done);
++	c.result = DMA_TRANS_ABORTED;
++	c.residue = 0;
++	sg_init_table(&sg, 1);
++	sg_dma_address(&sg) = payload;
++	sg_dma_len(&sg) = opcode;
++	tx = dmaengine_prep_slave_sg(chan, &sg, 1, DMA_MEM_TO_DEV,
++				    DMA_PREP_IMM_CMD | DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++	if (!tx)
++		return -EIO;
++	tx->callback_result = ipa25_complete;
++	tx->callback_param = &c;
++	cookie = dmaengine_submit(tx);
++	ret = dma_submit_error(cookie);
++	if (ret)
++		return ret;
++	dma_wmb();
++	dma_async_issue_pending(chan);
++	if (!wait_for_completion_timeout(&c.done, msecs_to_jiffies(2000))) {
++		*uncertain = true;
++		ret = dmaengine_terminate_sync(chan);
++		dev_err(dev, "IPA04: command %u timed out; terminate=%d; reboot before retry\n",
++			opcode, ret);
++		return -ETIMEDOUT;
++	}
++	dmaengine_synchronize(chan);
++	if (c.result != DMA_TRANS_NOERROR || c.residue) {
++		*uncertain = true;
++		dev_err(dev, "IPA04: command %u result=%d residue=%u\n",
++			opcode, c.result, c.residue);
++		return -EIO;
++	}
++	dev_info(dev, "IPA04: command opcode %u completed\n", opcode);
++	return 0;
++}
++
++/* Verify command completion independently of the BAM IRQ. Allow a small
++ * interval for IPA's internal command pipeline to finish the memory access.
++ */
++static bool ipa25_sram_equals(void __iomem *core, const u32 *expected)
++{
++	unsigned int i;
++
++	for (i = 0; i < IPA25_TEST_BYTES / sizeof(u32); i++)
++		if (readl(core + IPA25_SRAM_DIRECT + IPA25_AP_CTX_OFFSET + 4 * i) != expected[i])
++			return false;
++	return true;
++}
++
++static int ipa25_mem_command(struct device *dev, struct dma_chan *cmd,
++			     struct ipa25_dma_buffer *buf, dma_addr_t phys,
++			     bool from_ipa, bool *uncertain)
++{
++	dma_addr_t out = phys + offsetof(struct ipa25_dma_buffer, data);
++
++	buf->cmd.size = cpu_to_le32(IPA25_TEST_BYTES << 16);
++	buf->cmd.system_addr = cpu_to_le32(lower_32_bits(out));
++	buf->cmd.local_flags = cpu_to_le32(IPA25_AP_CTX_OFFSET |
++					 IPA25_DMA_SKIP_CLEAR |
++					 (from_ipa ? IPA25_DMA_FROM_IPA : 0));
++	return ipa25_submit_command(dev, cmd, phys, IPA25_DMA_SHARED_MEM, uncertain);
++}
++
++/* Real SRAM <-> system RAM transfers through the AP command pipe.
++ * No global table writes. The optional write test is limited to 32 bytes
++ * in the OEM AP processing context, only with MPSS held offline. Restore
++ * the original bytes and verify by MMIO before returning success.
++ * On uncertain completion intentionally retain the coherent allocation
++ * until reboot (hardware might still own it).
++ */
++static int ipa25_test_sram(struct device *dev, void __iomem *core,
++			   struct dma_chan *cmd, bool write_test)
++{
++	struct device *dma_dev = dmaengine_get_dma_device(cmd);
++	struct ipa25_dma_buffer *buf;
++	dma_addr_t phys, out;
++	u32 before[IPA25_TEST_BYTES / sizeof(u32)], pattern[ARRAY_SIZE(before)], shared;
++	bool uncertain, equal = false;
++	unsigned int i, n;
++	int ret;
++
++	static_assert(sizeof(struct ipa25_mem_cmd) == 16);
++	shared = readl(core + IPA25_SHARED_MEM_SIZE);
++	if (shared != 0x2000)
++		return dev_err_probe(dev, -ERANGE, "IPA04: unexpected SRAM size/restriction\n");
++	for (i = 0; i < ARRAY_SIZE(before); i++) {
++		before[i] = readl(core + IPA25_SRAM_DIRECT + IPA25_AP_CTX_OFFSET + 4 * i);
++		pattern[i] = ~before[i];
++	}
++	buf = dma_alloc_coherent(dma_dev, sizeof(*buf), &phys, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	out = phys + offsetof(struct ipa25_dma_buffer, data);
++	if (upper_32_bits(phys) || upper_32_bits(out + IPA25_TEST_BYTES - 1)) {
++		ret = -ERANGE;
++		goto free;
++	}
++	memset(buf, 0, sizeof(*buf));
++	for (i = 0; i < ARRAY_SIZE(before); i++)
++		buf->data[i] = cpu_to_le32(pattern[i]);
++	dev_info(dev, "IPA04: SRAM read command, bytes=%u offset=%#x\n",
++		 IPA25_TEST_BYTES, IPA25_AP_CTX_OFFSET);
++	ret = ipa25_mem_command(dev, cmd, buf, phys, true, &uncertain);
++	if (uncertain)
++		goto retain;
++	if (ret)
++		goto free;
++	for (n = 0; n < 50; n++) {
++		dma_rmb();
++		equal = true;
++		for (i = 0; i < ARRAY_SIZE(before); i++)
++			if (le32_to_cpu(READ_ONCE(buf->data[i])) != before[i])
++				equal = false;
++		if (equal)
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (!equal || !ipa25_sram_equals(core, before)) {
++		dev_err(dev, "IPA04: SRAM read mismatch (first word before=%08x dma=%08x)\n",
++			before[0], le32_to_cpu(buf->data[0]));
++		ret = -EIO;
++		goto retain;
++	}
++	dev_info(dev, "IPA04: PASS %u DMA bytes equal independent SRAM MMIO reads\n",
++		 IPA25_TEST_BYTES);
++	if (!write_test)
++		goto free;
++
++	/* The caller holds MPSS offline and there is no network interface.
++	 * Use AP context only; no canary, modem, or uC memory is modified.
++	 */
++	for (i = 0; i < ARRAY_SIZE(pattern); i++)
++		buf->data[i] = cpu_to_le32(pattern[i]);
++	ret = ipa25_mem_command(dev, cmd, buf, phys, false, &uncertain);
++	if (ret) {
++		dev_err(dev, "IPA04: write test failed; AP context might be changed\n");
++		goto retain;
++	}
++	for (n = 0; n < 50; n++) {
++		if (ipa25_sram_equals(core, pattern))
++			break;
++		usleep_range(1000, 2000);
++	}
++	equal = n != 50;
++	if (!equal) {
++		/* Don't reuse a payload that IPA might still be reading. */
++		dev_err(dev, "IPA04: write verification timed out; AP context might be changed\n");
++		ret = -EIO;
++		goto retain;
++	}
++	for (i = 0; i < ARRAY_SIZE(before); i++)
++		buf->data[i] = cpu_to_le32(before[i]);
++	ret = ipa25_mem_command(dev, cmd, buf, phys, false, &uncertain);
++	if (ret) {
++		dev_err(dev, "IPA04: restore command failed; AP context might be changed\n");
++		goto retain;
++	}
++	for (n = 0; n < 50; n++) {
++		if (ipa25_sram_equals(core, before))
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (n == 50) {
++		dev_err(dev, "IPA04: restore did not match original SRAM; reboot required\n");
++		ret = -EIO;
++		goto retain;
++	}
++	dev_info(dev, "IPA04: PASS SRAM write, MMIO verification and original contents restored\n");
++free:
++	dma_free_coherent(dma_dev, sizeof(*buf), buf, phys);
++	return ret;
++retain:
++	dev_err(dev, "IPA04: retaining uncertain DMA buffer; reboot before retry or MPSS startup\n");
++	return ret;
++}
++
++/* Create the remote-controlled DMA controller only after parent votes are
++ * live. Request all four AP channels; only the command pipe is programmed
++ * in this test. A future packet path can reuse these exact channel names.
++ */
++static int ipa25_transport_test(struct device *dev, void __iomem *core,
++				bool prepare_core, bool write_test)
++{
++	static const char * const names[] = { "lan-rx", "cmd-tx", "wan-tx", "wan-rx" };
++	struct dma_chan *chans[ARRAY_SIZE(names)] = {};
++	struct device_node *endpoints;
++	struct rproc *mpss = NULL;
++	u32 cfg, bcr = 0, phandle;
++	unsigned int i;
++	int ret;
++	bool changed = false;
++
++	cfg = readl(core + IPA25_COMP_CFG);
++	if (cfg == U32_MAX)
++		return -EIO;
++	if (!(cfg & IPA25_COMP_ENABLE) && !prepare_core)
++		dev_warn(dev, "IPA04: IPA core enable bit clear; channel allocation only, use prepare_core=1 with MPSS offline\n");
++	if (prepare_core) {
++		/* Prevent MPSS startup/shutdown racing global IPA configuration. */
++		ret = of_property_read_u32(dev->of_node, "lge,mpss", &phandle);
++		if (ret)
++			return ret;
++		mpss = rproc_get_by_phandle(phandle);
++		if (IS_ERR_OR_NULL(mpss))
++			return mpss ? PTR_ERR(mpss) : -ENODEV;
++		mutex_lock(&mpss->lock);
++		if (mpss->state != RPROC_OFFLINE) {
++			ret = dev_err_probe(dev, -EBUSY, "IPA04: prepare_core requires registered, offline MPSS\n");
++			goto unlock;
++		}
++	}
++	endpoints = of_get_child_by_name(dev->of_node, "dma-endpoints");
++	if (!endpoints) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
++	if (ret)
++		goto depopulate;
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		chans[i] = of_dma_request_slave_channel(endpoints, names[i]);
++		if (IS_ERR(chans[i])) {
++			ret = PTR_ERR(chans[i]);
++			chans[i] = NULL;
++			dev_err(dev, "IPA04: request %s failed: %d\n", names[i], ret);
++			goto release;
++		}
++		dev_info(dev, "IPA04: DMAengine channel %s acquired\n", names[i]);
++	}
++	dev_info(dev, "IPA04: PASS all four AP DMAengine channels acquired\n");
++	if (!(cfg & IPA25_COMP_ENABLE) && !prepare_core) {
++		ret = 0;
++		goto release;
++	}
++	if (prepare_core) {
++		bcr = readl(core + IPA25_BCR);
++		if (bcr == U32_MAX) {
++			ret = -EIO;
++			goto release;
++		}
++		/* OEM values, without the OEM global reset. Only while MPSS offline. */
++		writel(cfg | IPA25_COMP_ENABLE, core + IPA25_COMP_CFG);
++		writel(IPA25_BCR_VALUE, core + IPA25_BCR);
++		changed = true;
++		if (!(readl(core + IPA25_COMP_CFG) & IPA25_COMP_ENABLE) ||
++		    readl(core + IPA25_BCR) != IPA25_BCR_VALUE) {
++			ret = -EIO;
++			goto release;
++		}
++		dev_info(dev, "IPA04: temporary OEM core enable/BCR accepted (no global reset)\n");
++	}
++	ret = ipa25_test_sram(dev, core, chans[1], write_test);
++release:
++	/* On a failed transaction, terminate_sync already reset the command
++	 * pipe. Release all channel references before removing the provider.
++	 */
++	for (i = ARRAY_SIZE(names); i > 0; i--)
++		if (chans[i - 1])
++			dma_release_channel(chans[i - 1]);
++	if (changed) {
++		writel(bcr, core + IPA25_BCR);
++		writel(cfg, core + IPA25_COMP_CFG);
++		if (readl(core + IPA25_COMP_CFG) != cfg || readl(core + IPA25_BCR) != bcr) {
++			dev_err(dev, "IPA04: failed to restore core registers; reboot required\n");
++			ret = -EIO;
++		}
++	}
++depopulate:
++	of_platform_depopulate(dev);
++	of_node_put(endpoints);
++unlock:
++	if (mpss) {
++		mutex_unlock(&mpss->lock);
++		rproc_put(mpss);
++	}
++	return ret;
++}
++#endif
+diff --git a/drivers/net/ipa/h918_ipa_diag.c b/drivers/net/ipa/h918_ipa_diag.c
+index 25686ce..9a27e7a 100644
+--- a/drivers/net/ipa/h918_ipa_diag.c
++++ b/drivers/net/ipa/h918_ipa_diag.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Temporary H918 IPA03A/IPA03B/IPA03C resource and read-only diagnostic. */
++/* H918 IPA resource, identification and DMA transport bring-up. */
+ #include <linux/bits.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+@@ -16,7 +16,6 @@
+ #define H918_IPA_PEAK_BW 640000U
+ 
+ /* LG downstream ipa_v2/ipa_reg.h and ipa_ram_mmap.h. */
+-#define IPA25_CORE_OFFSET 0x40000
+ #define IPA25_COMP_HW_VERSION 0x30
+ #define IPA25_VERSION 0x34
+ #define IPA25_COMP_CFG 0x38
+@@ -24,7 +23,6 @@
+ #define IPA25_REQUIRED_SRAM 0x1fc0
+ 
+ /* OEM msm_sps_4k layout: sps/bam.c, EE0 only. */
+-#define IPA25_BAM_OFFSET 0x4000
+ #define IPA25_BAM_REVISION 0x1000
+ #define IPA25_BAM_NUM_PIPES 0x1008
+ #define IPA25_BAM_CTRL 0x0
+@@ -44,6 +42,20 @@ static bool bam;
+ module_param(bam, bool, 0400);
+ MODULE_PARM_DESC(bam, "Read IPA BAM identification and EE0 attributes (requires vote=1 identify=1)");
+ 
++#include "h918_ipa25_transport.h"
++
++static bool transport;
++module_param(transport, bool, 0400);
++MODULE_PARM_DESC(transport, "Claim AP DMA channels and exercise the immediate command transport");
++
++static bool prepare_core;
++module_param(prepare_core, bool, 0400);
++MODULE_PARM_DESC(prepare_core, "Temporary core enable/BCR, only with MPSS offline (requires transport)");
++
++static bool write_test;
++module_param(write_test, bool, 0400);
++MODULE_PARM_DESC(write_test, "Test DMA write and restore 32 bytes of AP context (requires offline MPSS and prepare_core)");
++
+ static int h918_bam_identify(struct device *dev, void __iomem *base)
+ {
+ 	u32 rev, raw_pipes, ctrl, attr, irq_mask, pipes, ees;
+@@ -123,41 +135,29 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+-	if (!res || res->start != 0x680000 || resource_size(res) != 0x4effc)
+-		return dev_err_probe(dev, -EINVAL, "unexpected IPA resource\n");
++	if (!res || res->start != 0x6c0000 || resource_size(res) != 0xeffc)
++		return dev_err_probe(dev, -EINVAL, "unexpected IPA core resource\n");
+ 
++	if (write_test && !prepare_core)
++		return -EINVAL;
++	if (prepare_core && !transport)
++		return -EINVAL;
++	if (transport && (!bam || !identify || !vote))
++		return dev_err_probe(dev, -EINVAL, "transport requires vote=1 identify=1 bam=1\n");
+ 	if (bam && (!identify || !vote))
+ 		return dev_err_probe(dev, -EINVAL, "bam requires vote=1 identify=1\n");
+ 	if (identify && !vote)
+ 		return dev_err_probe(dev, -EINVAL, "identify requires vote=1\n");
+ 	if (identify) {
+-		struct resource id_res = {
+-			.start = res->start + IPA25_CORE_OFFSET,
+-			.end = res->start + IPA25_CORE_OFFSET + IPA25_SHARED_MEM_SIZE + 3,
+-			.flags = IORESOURCE_MEM,
+-			.name = "h918-ipa-identification",
+-		};
+-
+-		if (id_res.end > res->end)
+-			return -EINVAL;
+-		id_base = devm_ioremap_resource(dev, &id_res);
++		id_base = devm_ioremap_resource(dev, res);
+ 		if (IS_ERR(id_base))
+-			return dev_err_probe(dev, PTR_ERR(id_base), "IPA03B register mapping\n");
++			return dev_err_probe(dev, PTR_ERR(id_base), "IPA core mapping\n");
+ 	}
+-
+ 	if (bam) {
+-		struct resource bam_res = {
+-			.start = res->start + IPA25_BAM_OFFSET,
+-			.end = res->start + IPA25_BAM_OFFSET + IPA25_BAM_EE0_PIPE_ATTR + 3,
+-			.flags = IORESOURCE_MEM,
+-			.name = "h918-ipa-bam-identification",
+-		};
+-
+-		if (bam_res.end > res->end)
+-			return -EINVAL;
+-		bam_base = devm_ioremap_resource(dev, &bam_res);
+-		if (IS_ERR(bam_base))
+-			return dev_err_probe(dev, PTR_ERR(bam_base), "IPA03C BAM register mapping\n");
++		/* Only read identification while the child is not populated. */
++		bam_base = devm_ioremap(dev, 0x684000, IPA25_BAM_EE0_PIPE_ATTR + 4);
++		if (!bam_base)
++			return -ENOMEM;
+ 	}
+ 
+ 	core = devm_clk_get(dev, "core");
+@@ -214,6 +214,8 @@ static int h918_ipa_diag_probe(struct platform_device *pdev)
+ 		ret = h918_ipa_identify(dev, id_base);
+ 	if (!ret && bam)
+ 		ret = h918_bam_identify(dev, bam_base);
++	if (!ret && transport)
++		ret = ipa25_transport_test(dev, id_base, prepare_core, write_test);
+ 	clk_disable_unprepare(core);
+ 
+ clear_imem:
+@@ -242,6 +244,7 @@ put_rate:
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "IPA03A vote test failed\n");
+ 	dev_info(dev, "IPA03A: PASS temporary votes accepted and released; %s\n",
++		 transport ? "transport test (see IPA04 results)" :
+ 		 identify ? "read-only MMIO" : "no MMIO");
+ 	return 0;
+ }

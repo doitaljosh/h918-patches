@@ -1,0 +1,72 @@
+diff --git a/drivers/gpu/drm/panel/panel-lg-sw49407.c b/drivers/gpu/drm/panel/panel-lg-sw49407.c
+index 81872e0..3a7b934 100644
+--- a/drivers/gpu/drm/panel/panel-lg-sw49407.c
++++ b/drivers/gpu/drm/panel/panel-lg-sw49407.c
+@@ -27,7 +27,6 @@ struct sw49407 {
+     struct backlight_device *second_bl;
+     bool prepared;
+     bool enabled;
+-    bool wake_needed;
+     bool preserve;
+     bool lab_on, ibb_on;
+     /* Preserve bias rails until a verified PMI8994 provider exists. */
+@@ -170,17 +169,7 @@ static int sw49407_prepare(struct drm_panel *panel)
+     if (p->prepared)
+         return 0;
+     if (p->preserve) {
+-        if (p->wake_needed) {
+-            ret = mipi_dsi_dcs_set_display_on(p->dsi);
+-            if (ret < 0)
+-                return ret;
+-            ret = mipi_dsi_dcs_exit_sleep_mode(p->dsi);
+-            if (ret < 0)
+-                return ret;
+-            msleep(90);
+-            p->wake_needed = false;
+-        }
+-        dev_info(&p->dsi->dev, "PANEL01: warm prepare; bias retained\n");
++        dev_info(&p->dsi->dev, "PANEL02: prepare; panel awake, bias retained\n");
+         p->prepared = true;
+         return 0;
+     }
+@@ -269,7 +258,7 @@ static int sw49407_enable(struct drm_panel *panel)
+     if (ret)
+         return ret;
+     p->enabled = true;
+-    dev_info(&p->dsi->dev, "PANEL01: enabled\n");
++    dev_info(&p->dsi->dev, "PANEL02: enabled\n");
+     return 0;
+ }
+ 
+@@ -278,12 +267,14 @@ static int sw49407_disable(struct drm_panel *panel)
+     struct sw49407 *p = to_sw49407(panel);
+     int ret;
+ 
++    if (!p->enabled)
++        return 0;
+     /* DRM panel core has already blanked the primary WLED. */
+     ret = backlight_disable(p->second_bl);
+     if (ret)
+         return ret;
+     p->enabled = false;
+-    dev_info(&p->dsi->dev, "PANEL01: backlights blanked\n");
++    dev_info(&p->dsi->dev, "PANEL02: backlights blanked\n");
+     return 0;
+ }
+ 
+@@ -298,10 +289,14 @@ static int sw49407_unprepare(struct drm_panel *panel)
+     ret = sw49407_disable(panel);
+     if (ret)
+         return ret;
++    if (p->preserve) {
++        p->prepared = false;
++        dev_info(&p->dsi->dev, "PANEL02: unprepare; no DCS sleep, bias retained\n");
++        return 0;
++    }
+     ret = mipi_dsi_dcs_set_display_off(p->dsi);
+     sleep_ret = mipi_dsi_dcs_enter_sleep_mode(p->dsi);
+     msleep(90);
+-    p->wake_needed = true;
+     p->prepared = false;
+     if (!p->preserve)
+         sw49407_power_off(p);

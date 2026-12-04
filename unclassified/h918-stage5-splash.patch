@@ -1,0 +1,26 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -333,3 +333,22 @@
+     no-sdio;
+     status = "okay";
+ };
++
++/* H918 Stage 5A - EXPERIMENT: reuse the LK/Download Mode scanout.
++ * NO MDSS/DSI register writes here. Underlying 0x84201000 memory reservation
++ * already exists in Stage1B. Assumed 1440x2720 32-bit pixel layout and stride.
++ * Actual bootloader stride/pixel format have NOT been measured yet.
++ */
++&{/chosen} {
++    h918_stage5_splash: framebuffer@84201000 {
++        compatible = "simple-framebuffer";
++        reg = <0x0 0x84201000 0x0 0x00ef1000>;
++        display = <&mdss>;
++        memory-region = <&lg_panel_splash>;
++        width = <1440>;
++        height = <2720>;
++        stride = <5760>;
++        format = "a8r8g8b8";
++        status = "okay";
++    };
++};

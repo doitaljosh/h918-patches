@@ -1,0 +1,113 @@
+diff --git a/drivers/net/ipa/h918_ipa_diag.c b/drivers/net/ipa/h918_ipa_diag.c
+index 8d3bf04..9449132 100644
+--- a/drivers/net/ipa/h918_ipa_diag.c
++++ b/drivers/net/ipa/h918_ipa_diag.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/sysfs.h>
+ 
+ #define H918_IPA_RATE 200000000UL
+ #define H918_IPA_AVG_BW 80000U
+@@ -276,6 +277,59 @@ put_rate:
+ 	return 0;
+ }
+ 
++/* Match the established IPA sysfs ABI consumed by ModemManager's DPM code.
++ * Endpoint numbers are from the AP perspective (WAN TX 4, WAN RX 5).
++ * Do not advertise MAPv4/v5 checksum offload: this backend uses plain MAP.
++ */
++static ssize_t version_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	return sysfs_emit(buf, "2.5\n");
++}
++static DEVICE_ATTR_RO(version);
++
++static ssize_t tx_endpoint_id_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "4\n");
++}
++static DEVICE_ATTR_RO(tx_endpoint_id);
++
++static ssize_t rx_endpoint_id_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "5\n");
++}
++static DEVICE_ATTR_RO(rx_endpoint_id);
++
++static struct device_attribute dev_attr_modem_tx = __ATTR(modem_tx, 0444,
++							   tx_endpoint_id_show, NULL);
++static struct device_attribute dev_attr_modem_rx = __ATTR(modem_rx, 0444,
++							   rx_endpoint_id_show, NULL);
++
++static struct attribute *h918_ipa_version_attrs[] = {
++	&dev_attr_version.attr, NULL,
++};
++static const struct attribute_group h918_ipa_version_group = {
++	.attrs = h918_ipa_version_attrs,
++};
++static struct attribute *h918_ipa_modem_attrs[] = {
++	&dev_attr_tx_endpoint_id.attr, &dev_attr_rx_endpoint_id.attr, NULL,
++};
++static const struct attribute_group h918_ipa_modem_group = {
++	.name = "modem", .attrs = h918_ipa_modem_attrs,
++};
++static struct attribute *h918_ipa_endpoint_attrs[] = {
++	&dev_attr_modem_tx.attr, &dev_attr_modem_rx.attr, NULL,
++};
++static const struct attribute_group h918_ipa_endpoint_group = {
++	.name = "endpoint_id", .attrs = h918_ipa_endpoint_attrs,
++};
++static const struct attribute_group *h918_ipa_groups[] = {
++	&h918_ipa_version_group, &h918_ipa_modem_group,
++	&h918_ipa_endpoint_group, NULL,
++};
++
+ static const struct of_device_id h918_ipa_diag_match[] = {
+ 	{ .compatible = "lge,h918-ipa-diagnostic" },
+ 	{ }
+@@ -283,7 +337,8 @@ static const struct of_device_id h918_ipa_diag_match[] = {
+ /* Intentionally omit MODULE_DEVICE_TABLE: no automatic loading. */
+ static struct platform_driver h918_ipa_diag_driver = {
+ 	.driver = {
+-		.name = "h918-ipa-diag",
++		.name = "ipa",
++		.dev_groups = h918_ipa_groups,
+ 		.of_match_table = h918_ipa_diag_match,
+ 		.suppress_bind_attrs = true,
+ 	},
+diff --git a/drivers/net/ipa/ipa_main.c b/drivers/net/ipa/ipa_main.c
+index 14ac2d2..8800caf 100644
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -1020,7 +1020,25 @@ static struct platform_driver ipa_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(ipa_driver);
++/* The experimental H918 backend owns the IPA platform driver name on H918
++ * so unmodified ModemManager can recognize the modem network port. Never
++ * register two platform drivers with the same name on that machine.
++ */
++static int __init ipa_driver_init(void)
++{
++	if (IS_ENABLED(CONFIG_QCOM_IPA_H918_DIAG) &&
++	    of_machine_is_compatible("lg,h918"))
++		return -ENODEV;
++
++	return platform_driver_register(&ipa_driver);
++}
++module_init(ipa_driver_init);
++
++static void __exit ipa_driver_exit(void)
++{
++	platform_driver_unregister(&ipa_driver);
++}
++module_exit(ipa_driver_exit);
+ 
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("Qualcomm IP Accelerator device driver");

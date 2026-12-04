@@ -1,0 +1,56 @@
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -153,6 +153,7 @@
+ dtb-$(CONFIG_ARCH_QCOM)	+= msm8994-sony-xperia-kitakami-satsuki.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= msm8994-sony-xperia-kitakami-sumire.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= msm8994-sony-xperia-kitakami-suzuran.dtb
++dtb-$(CONFIG_ARCH_QCOM) += msm8996-lg-h918.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= msm8996-mtp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= msm8996-oneplus3.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= msm8996-oneplus3t.dtb
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -20,6 +20,9 @@
+     const: "/"
+   compatible:
+     oneOf:
++      - items:
++          - const: lg,h918
++          - const: qcom,msm8996
+       - items:
+           - enum:
+               - qcom,apq8016-sbc
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * LG V20 H918 (T-Mobile), Elsa rev 1.0.
++ *
++ * Stage 0: board identification ONLY. This DT lacks the essential memory
++ * reservations, PMIC supply connections and enabled peripherals for a
++ * safe hardware boot. DO NOT FLASH THIS DTB OR A BOOT IMAGE USING IT.
++ *
++ * Stock LG 3.18 FDT identification, confirmed from H918 rev 1.0 DTB:
++ * qcom,msm-id   = <0xf6 0x30001>;
++ * qcom,pmic-id  = <0x20009 0x10013 0 0>;
++ * qcom,board-id = <0xc08 0>;
++ */
++
++/dts-v1/;
++
++#include "msm8996.dtsi"
++
++/ {
++	model = "LG Electronics LG V20 (H918)";
++	compatible = "lg,h918", "qcom,msm8996";
++	chassis-type = "handset";
++
++	qcom,msm-id = <0xf6 0x30001>;
++	qcom,pmic-id = <0x20009 0x10013 0x0 0x0>;
++	qcom,board-id = <0xc08 0x0>;
++};

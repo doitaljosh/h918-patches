@@ -1,0 +1,69 @@
+diff --git a/drivers/dma/qcom/bam_dma.c b/drivers/dma/qcom/bam_dma.c
+index 668fd15..841e4c8 100644
+--- a/drivers/dma/qcom/bam_dma.c
++++ b/drivers/dma/qcom/bam_dma.c
+@@ -66,6 +66,7 @@ struct bam_async_desc {
+ 
+ 	u32 num_desc;
+ 	u32 xfer_len;
++	size_t rx_transferred;
+ 
+ 	/* transaction flags, EOT|EOB|NWD */
+ 	u16 flags;
+@@ -837,6 +838,37 @@ static int bam_resume(struct dma_chan *chan)
+ 	return 0;
+ }
+ 
++/*
++ * IPA v2.x RX completion reports the received length in the hardware FIFO
++ * descriptor, rather than in the original software descriptor.  Account for
++ * each completed chunk before advancing the ring head.  TX is unchanged.
++ */
++static void bam_account_rx(struct bam_chan *bchan,
++			   struct bam_async_desc *async_desc)
++{
++	struct bam_desc_hw *fifo = PTR_ALIGN(bchan->fifo_virt,
++					    sizeof(struct bam_desc_hw));
++	unsigned int i;
++
++	if (async_desc->dir != DMA_DEV_TO_MEM)
++		return;
++
++	for (i = 0; i < async_desc->xfer_len; i++) {
++		u16 requested = le16_to_cpu(async_desc->curr_desc[i].size);
++		u16 received = le16_to_cpu(READ_ONCE(
++			fifo[(bchan->head + i) % MAX_DESCRIPTORS].size));
++
++		if (received > requested) {
++			async_desc->vd.tx_result.result = DMA_TRANS_READ_FAILED;
++			continue;
++		}
++		async_desc->rx_transferred += received;
++	}
++
++	async_desc->vd.tx_result.residue =
++		async_desc->length - async_desc->rx_transferred;
++}
++
+ /**
+  * process_channel_irqs - processes the channel interrupts
+  * @bdev: bam controller
+@@ -868,7 +900,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 
+ 		guard(spinlock_irqsave)(&bchan->vc.lock);
+ 
+-		offset = readl_relaxed(bam_addr(bdev, i, BAM_P_SW_OFSTS)) &
++		/* Order FIFO writeback reads after the completion offset. */
++		offset = readl(bam_addr(bdev, i, BAM_P_SW_OFSTS)) &
+ 				       P_SW_OFSTS_MASK;
+ 		offset /= sizeof(struct bam_desc_hw);
+ 
+@@ -884,6 +917,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 			if (avail < async_desc->xfer_len)
+ 				break;
+ 
++			bam_account_rx(bchan, async_desc);
++
+ 			/* manage FIFO */
+ 			bchan->head += async_desc->xfer_len;
+ 			bchan->head %= MAX_DESCRIPTORS;

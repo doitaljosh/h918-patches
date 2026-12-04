@@ -1,0 +1,134 @@
+diff --git a/sound/soc/codecs/wcd9335.c b/sound/soc/codecs/wcd9335.c
+index 1afef6a..5a47d02 100644
+--- a/sound/soc/codecs/wcd9335.c
++++ b/sound/soc/codecs/wcd9335.c
+@@ -4372,45 +4372,95 @@ static int wcd9335_codec_enable_mclk(struct snd_soc_dapm_widget *w,
+  */
+ #define WCD9335_TASHA_BOOST0_PATH_CTL 0x0c19
+ 
++static void wcd9335_tasha_dump_rx7(struct wcd9335_codec *wcd)
++{
++	static const unsigned int regs[] = {
++		WCD9335_CDC_RX_INP_MUX_RX_INT7_CFG0,
++		WCD9335_CDC_RX_INP_MUX_RX_INT7_CFG1,
++		WCD9335_CDC_RX7_RX_PATH_CTL,
++		WCD9335_CDC_RX7_RX_PATH_CFG0,
++		WCD9335_CDC_RX7_RX_PATH_CFG1,
++		WCD9335_CDC_RX7_RX_PATH_MIX_CTL,
++		WCD9335_CDC_RX7_RX_VOL_CTL,
++		WCD9335_TASHA_BOOST0_PATH_CTL,
++		WCD9335_CDC_BOOST0_BOOST_CTL,
++		WCD9335_CDC_BOOST0_BOOST_CFG1,
++		WCD9335_CDC_BOOST0_BOOST_CFG2,
++		WCD9335_CODEC_RPM_CLK_MCLK_CFG,
++		WCD9335_CDC_CLK_RST_CTRL_MCLK_CONTROL,
++		WCD9335_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
++		WCD9335_SWR_CONTROL,
++	};
++	unsigned int val;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		ret = regmap_read_bypassed(wcd->regmap, regs[i], &val);
++		if (ret)
++			dev_warn(wcd->dev, "Tasha RX7 reg %#06x read failed: %d\n",
++				 regs[i], ret);
++		else
++			dev_info(wcd->dev, "Tasha RX7 reg %#06x = %#04x\n",
++				 regs[i], val);
++	}
++}
++
+ static int wcd9335_tasha_spk_event(struct snd_soc_dapm_widget *w,
+ 				   struct snd_kcontrol *kc, int event)
+ {
+ 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
++	struct wcd9335_codec *wcd = dev_get_drvdata(comp->dev);
+ 	int ret;
+ 
+-	if (event == SND_SOC_DAPM_POST_PMU) {
+-		ret = snd_soc_component_update_bits(comp, WCD9335_TASHA_BOOST0_PATH_CTL, 0x10, 0x10);
+-		if (ret < 0)
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		/* LG's CONFIG_MACH_LGE initialization selects 0x58 for
++		 * BOOST0, rather than the generic 0x50. This is the codec
++		 * digital chain, not the amplifier high-voltage boost.
++		 */
++		ret = regmap_write_bits(wcd->regmap,
++				WCD9335_CDC_BOOST0_BOOST_CTL, 0x7c, 0x58);
++		if (ret)
+ 			return ret;
+-		ret = snd_soc_component_update_bits(comp, WCD9335_CDC_RX7_RX_PATH_CFG1, 0x01, 0x01);
+-		if (ret < 0)
++		ret = regmap_write_bits(wcd->regmap,
++				WCD9335_TASHA_BOOST0_PATH_CTL, 0x10, 0x10);
++		if (ret)
++			return ret;
++		ret = regmap_write_bits(wcd->regmap,
++				WCD9335_CDC_RX7_RX_PATH_CFG1, 0x01, 0x01);
++		if (ret)
+ 			return ret;
+-		ret = snd_soc_component_update_bits(comp, WCD9335_CDC_RX7_RX_PATH_CTL, 0x10, 0);
+-		if (ret < 0)
++		return 0;
++	case SND_SOC_DAPM_POST_PMU:
++		/* Unmute only after the interpolator has been powered. */
++		ret = regmap_write_bits(wcd->regmap,
++				WCD9335_CDC_RX7_RX_PATH_CTL, 0x10, 0);
++		if (ret)
+ 			return ret;
+-		ret = snd_soc_component_update_bits(comp, WCD9335_CDC_RX7_RX_PATH_MIX_CTL, 0x10, 0);
+-		if (ret < 0)
++		ret = regmap_write_bits(wcd->regmap,
++				WCD9335_CDC_RX7_RX_PATH_MIX_CTL, 0x10, 0);
++		if (ret)
+ 			return ret;
+-		dev_info(comp->dev, "Tasha RX7: ctl=%#x cfg1=%#x mix=%#x vol=%#x boost-path=%#x\n",
+-			 snd_soc_component_read(comp, WCD9335_CDC_RX7_RX_PATH_CTL),
+-			 snd_soc_component_read(comp, WCD9335_CDC_RX7_RX_PATH_CFG1),
+-			 snd_soc_component_read(comp, WCD9335_CDC_RX7_RX_PATH_MIX_CTL),
+-			 snd_soc_component_read(comp, WCD9335_CDC_RX7_RX_VOL_CTL),
+-			 snd_soc_component_read(comp, WCD9335_TASHA_BOOST0_PATH_CTL));
++		wcd9335_tasha_dump_rx7(wcd);
+ 		return 0;
++	case SND_SOC_DAPM_PRE_PMD:
++		return regmap_write_bits(wcd->regmap,
++				WCD9335_CDC_RX7_RX_PATH_CTL, 0x10, 0x10);
++	case SND_SOC_DAPM_POST_PMD:
++		regmap_write_bits(wcd->regmap,
++				WCD9335_CDC_RX7_RX_PATH_CFG1, 0x01, 0);
++		return regmap_write_bits(wcd->regmap,
++				WCD9335_TASHA_BOOST0_PATH_CTL, 0x10, 0);
+ 	}
+-
+-	snd_soc_component_update_bits(comp, WCD9335_CDC_RX7_RX_PATH_CTL, 0x10, 0x10);
+-	snd_soc_component_update_bits(comp, WCD9335_CDC_RX7_RX_PATH_CFG1, 0x01, 0);
+-	snd_soc_component_update_bits(comp, WCD9335_TASHA_BOOST0_PATH_CTL, 0x10, 0);
+ 	return 0;
+ }
+ 
+ static const struct snd_soc_dapm_widget wcd9335_dapm_widgets[] = {
+ 	SND_SOC_DAPM_OUTPUT("SPK1 OUT"),
+-	SND_SOC_DAPM_PGA_E("RX INT7 Speaker Chain", SND_SOC_NOPM, 0, 0,
++	SND_SOC_DAPM_MIXER_E("RX INT7 Speaker Chain", SND_SOC_NOPM, 0, 0,
+ 			   NULL, 0, wcd9335_tasha_spk_event,
+-			   SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
++			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
++			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+ 	/* TODO SPK2 OUT */
+ 	SND_SOC_DAPM_OUTPUT("EAR"),
+ 	SND_SOC_DAPM_OUTPUT("HPHL"),
+diff --git a/sound/soc/codecs/wsa881x.c b/sound/soc/codecs/wsa881x.c
+index 04d55b7..bcfd6cd 100644
+--- a/sound/soc/codecs/wsa881x.c
++++ b/sound/soc/codecs/wsa881x.c
+@@ -1291,6 +1291,8 @@ static void wsa881x_tasha_dump_pa(struct wsa881x_priv *wsa)
+ 	static const unsigned int regs[] = {
+ 		WSA881X_CDC_DIG_CLK_CTL, WSA881X_CDC_ANA_CLK_CTL,
+ 		WSA881X_TEMP_OP, WSA881X_CDC_RX_CTL,
++		WSA881X_CDC_RST_CTL, WSA881X_CLOCK_CONFIG,
++		WSA881X_SDM_PDM9_LSB, WSA881X_SDM_PDM9_MSB,
+ 		WSA881X_SPKR_DAC_CTL, WSA881X_SPKR_DRV_EN,
+ 		WSA881X_SPKR_DRV_GAIN, WSA881X_SPKR_OCP_CTL,
+ 		WSA881X_BOOST_EN_CTL, WSA881X_SPKR_STATUS1,

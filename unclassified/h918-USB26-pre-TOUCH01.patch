@@ -1,0 +1,1256 @@
+diff --git a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+index 2037fffc7..8ac80df16 100644
+--- a/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
++++ b/arch/arm64/boot/dts/qcom/msm8996-lg-h918.dts
+@@ -15,6 +15,11 @@
+ /dts-v1/;
+ 
+ #include "msm8996.dtsi"
++#include "pm8994.dtsi"
++#include "pmi8994.dtsi"
++#include "pmi8996.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/linux-event-codes.h>
+ 
+ / {
+ 	model = "LG Electronics LG V20 (H918)";
+@@ -25,3 +30,408 @@ / {
+ 	qcom,pmic-id = <0x20009 0x10013 0x0 0x0>;
+ 	qcom,board-id = <0xc08 0x0>;
+ };
++
++/*
++ * Stage 1A: Enable the PMICs and basic UFS host/PHY.
++ * The voltage values follow MSM8996 peer board configurations and are
++ * cross-referenced against LG's 3.18 storage definitions where available.
++ * They have NOT been verified on live H918 mainline hardware.
++ */
++&rpm_requests {
++	regulators {
++		compatible = "qcom,rpm-pm8994-regulators";
++
++		vreg_s4a_1p8: s4 {
++			regulator-name = "vreg_s4a_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-always-on;
++		};
++
++		vreg_l12a_1p8: l12 {
++			regulator-name = "vreg_l12a_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-allow-set-load;
++		};
++
++		vreg_l20a_2p95: l20 {
++			regulator-name = "vreg_l20a_2p95";
++			regulator-min-microvolt = <2950000>;
++			regulator-max-microvolt = <2950000>;
++			regulator-allow-set-load;
++		};
++
++		vreg_l25a_1p2: l25 {
++			regulator-name = "vreg_l25a_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-allow-set-load;
++			regulator-always-on;
++		};
++
++		vreg_l28a_0p925: l28 {
++			regulator-name = "vreg_l28a_0p925";
++			regulator-min-microvolt = <925000>;
++			regulator-max-microvolt = <925000>;
++			regulator-allow-set-load;
++		};
++	};
++};
++
++&tlmm {
++	ufs_reset_default: ufs-reset-state {
++		pins = "gpio74";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++};
++
++&ufsphy {
++	vdda-phy-supply = <&vreg_l28a_0p925>;
++	vdda-pll-supply = <&vreg_l12a_1p8>;
++	status = "okay";
++};
++
++&ufshc {
++	vcc-supply = <&vreg_l20a_2p95>;
++	vccq-supply = <&vreg_l25a_1p2>;
++	vccq2-supply = <&vreg_s4a_1p8>;
++	vdd-hba-supply = <&vreg_l25a_1p2>;
++
++	vcc-max-microamp = <600000>;
++	vccq-max-microamp = <450000>;
++	vccq2-max-microamp = <450000>;
++
++	pinctrl-names = "default";
++	pinctrl-0 = <&ufs_reset_default>;
++	/* H918's FET inverts TLMM GPIO74 at the UFS RESET_N pin. */
++	reset-gpios = <&tlmm 74 GPIO_ACTIVE_HIGH>;
++	status = "okay";
++};
++
++/*
++ * Stage 1B: LG H918 stock boot-loader memory exclusions.
++ *
++ * Source: H918 stock Android DTB #18 (board-id 0xc08), cross-checked against
++ * the rooted live DTB. The modem/peripheral region boundaries in stock LG
++ * differ from the generic msm8996.dtsi memory map.
++ *
++ * Don't enable rproc or test boot based on this mapping alone. The individual
++ * ADSP/SLPI/GPU/Venus/MBA subdivision is still PROVISIONAL; the LG DTB only
++ * exposes one larger peripheral group. Preserve stock boot/recovery images.
++ *
++ * Keep 0x85800000..0x88000000 secure (hypervisor, XBL, SMEM, TZ).
++ * The generic TZ node extends to 0x88800000, 8 MiB too far for LG's layout.
++ */
++&tz_mem {
++	reg = <0x0 0x86200000 0x0 0x1e00000>;
++};
++
++/* Recreate these with correct unit addresses and stable phandle labels. */
++&{/reserved-memory} {
++	/delete-node/ mpss@88800000;
++	/delete-node/ adsp@8ea00000;
++	/delete-node/ slpi@90500000;
++	/delete-node/ gpu@90f00000;
++	/delete-node/ venus@91000000;
++	/delete-node/ mba@91500000;
++
++	mpss_mem: mpss@88000000 {
++		reg = <0x0 0x88000000 0x0 0x6900000>;
++		no-map;
++	};
++
++	adsp_mem: adsp@8e900000 {
++		reg = <0x0 0x8e900000 0x0 0x1b00000>;
++		no-map;
++	};
++
++	slpi_mem: slpi@90400000 {
++		reg = <0x0 0x90400000 0x0 0xa00000>;
++		no-map;
++	};
++
++	gpu_mem: gpu@90e00000 {
++		compatible = "shared-dma-pool";
++		reg = <0x0 0x90e00000 0x0 0x100000>;
++		no-map;
++	};
++
++	venus_mem: venus@90f00000 {
++		reg = <0x0 0x90f00000 0x0 0x500000>;
++		no-map;
++	};
++
++	mba_mem: mba@91400000 {
++		reg = <0x0 0x91400000 0x0 0x200000>;
++		no-map;
++	};
++
++	/* LG keeps the original panel and HDMI splash buffers reserved. */
++	lg_panel_splash: framebuffer@84201000 {
++		reg = <0x0 0x84201000 0x0 0x15ff000>;
++		no-map;
++	};
++
++	lg_hdmi_splash: framebuffer@b1c00000 {
++		reg = <0x0 0xb1c00000 0x0 0x23ff000>;
++		no-map;
++	};
++
++	/* Protect Android's ramoops and crash-framebuffer storage. */
++	lg_ramoops: memory@c0000000 {
++		reg = <0x0 0xc0000000 0x0 0x100000>;
++		no-map;
++	};
++
++	lg_crash_fb: framebuffer@c0100000 {
++		reg = <0x0 0xc0100000 0x0 0xc00000>;
++		no-map;
++	};
++};
++
++/*
++ * Stage 1C: live H918 bootloader-provided RAM banks.
++ *
++ * Recovered from the rooted stock Oreo H918 /sys/firmware/fdt.
++ * Bank 0: 0x80000000..0x100000000 (2 GiB)
++ * Bank 1: 0x100000000..0x17e4c0000 (0x7e4c0000 bytes).
++ *
++ * Unlike the stock DTB in boot.img (which contains a zero placeholder),
++ * the running FDT contains these two banks after bootloader fixups.
++ * Explicitly provide the measured banks in case a different loader path
++ * does not rewrite /memory. A DTB build does NOT validate bootloader use.
++ */
++&{/memory@80000000} {
++	reg = <0x0 0x80000000 0x0 0x80000000
++	       0x1 0x00000000 0x0 0x7e4c0000>;
++};
++
++/*
++ * Stage 1F USB diagnostic: USB2-only peripheral on the primary DWC3.
++ * The ANX7688 Type-C/PD controller is NOT brought up by this patch.
++ * This is a first enumeration experiment, not production USB-C support.
++ */
++&rpm_requests {
++	regulators {
++		vreg_l24a_3p075: l24 {
++			regulator-name = "vreg_l24a_3p075";
++			regulator-min-microvolt = <3075000>;
++			regulator-max-microvolt = <3075000>;
++			regulator-allow-set-load;
++		};
++	};
++};
++
++&hsusb_phy1 {
++	vdd-supply = <&vreg_l28a_0p925>;
++	vdda-pll-supply = <&vreg_l12a_1p8>;
++	vdda-phy-dpdm-supply = <&vreg_l24a_3p075>;
++	status = "okay";
++};
++
++&usb3 {
++	qcom,select-utmi-as-pipe-clk;
++	status = "okay";
++};
++
++&usb3_dwc3 {
++	dr_mode = "peripheral";
++	/* Keep SuperSpeed out of the first USB gadget experiment. */
++	phys = <&hsusb_phy1>;
++	phy-names = "usb2-phy";
++	maximum-speed = "high-speed";
++};
++
++/* Stage 4 H918 bus and peripheral experiments. No storage writes here. */
++
++/* Real devices on these buses, per H918 rev 1.0 stock FDT:
++ * BLSP1 QUP3: cameras/eeprom (no drivers instantiated until ported)
++ * BLSP1 QUP6: ANX7688, ES9218, LM3697 (vendor-specific; staged only)
++ * BLSP2 QUP1: SMB1351 secondary charger (vendor-specific; staged only)
++ * BLSP2 QUP2: PN548 NFC (vendor-specific; staged only)
++ * I2C controller driver makes /dev/i2c-X available; doesn't auto-probe chips.
++ */
++&blsp1_i2c3 { clock-frequency = <100000>; status = "okay"; };
++&blsp1_i2c6 { clock-frequency = <100000>; status = "okay"; };
++&blsp2_i2c1 { clock-frequency = <100000>; status = "okay"; };
++&blsp2_i2c2 { clock-frequency = <100000>; status = "okay"; };
++
++/* UART physically used by Broadcom Bluetooth on LG stock firmware.
++ * The HCI chip's regulator-enable, wake GPIOs, chip variant and firmware
++ * loading still need validated DT integration, so no HCI child yet.
++ */
++&blsp1_uart2 { status = "okay"; };
++
++/* H918-UFS3B: enable UFS host and PHY for controlled probing. */
++
++/* Stock H918 I2C endpoints documented, but not electrically enabled by
++ * this file. Creating unsupported compatible nodes would be misleading.
++ * 0x0757a000 : 0x28 ANX7688 Type-C/PD, 0x72 ANX7688 video,
++ *               0x48 ESS ES9218, 0x36 LM3697 backlight.
++ * 0x075b5000 : 0x1d Qualcomm SMB1351 charger.
++ * 0x075b6000 : 0x28 NXP PN548 NFC.
++ * 0x07577000 : LG Qualcomm camera EEPROM/sensors.
++ */
++
++/* Stock LG mapping: PM8994 RESIN Volume Down, PM8994 GPIO2 Volume Up. */
++&pm8994_resin { linux,code = <KEY_VOLUMEDOWN>; status = "okay"; };
++/ {
++    h918_stage4_keys: gpio-keys {
++        compatible = "gpio-keys";
++        vol-up {
++            label = "volume_up";
++            gpios = <&pm8994_gpios 2 GPIO_ACTIVE_LOW>;
++            linux,code = <KEY_VOLUMEUP>;
++            debounce-interval = <15>;
++            wakeup-source;
++        };
++    };
++};
++
++/* H918 rev1.0 SDHC2: PM8994 L21 2.95V, L13 I/O 1.8-2.95V,
++ * TLMM95 active-low card-detect. Restrict speed to 25 MHz initially.
++ */
++&rpm_requests {
++    regulators {
++        vreg_l21a_sd: l21 {
++            regulator-name = "vreg_l21a_sd";
++            regulator-min-microvolt = <2950000>;
++            regulator-max-microvolt = <2950000>;
++            regulator-allow-set-load;
++        };
++        vreg_l13a_sd: l13 {
++            regulator-name = "vreg_l13a_sd";
++            regulator-min-microvolt = <1800000>;
++            regulator-max-microvolt = <2950000>;
++            regulator-allow-set-load;
++        };
++    };
++};
++&tlmm {
++    h918_sd_cd: h918-sd-card-detect-state {
++        pins = "gpio95";
++        function = "gpio";
++        bias-pull-up;
++        input-enable;
++    };
++};
++&sdhc2 {
++    vmmc-supply = <&vreg_l21a_sd>;
++    vqmmc-supply = <&vreg_l13a_sd>;
++    bus-width = <4>;
++    max-frequency = <25000000>;
++    cd-gpios = <&tlmm 95 GPIO_ACTIVE_LOW>;
++    pinctrl-names = "default", "sleep";
++    pinctrl-0 = <&sdc2_state_on &h918_sd_cd>;
++    pinctrl-1 = <&sdc2_state_off &h918_sd_cd>;
++    no-mmc;
++    no-sdio;
++    status = "okay";
++};
++
++/* H918 native display / SW49407.  Based on LG elsa_tmo_us rev1.0.
++ * Option preserve: do not change GPIOs, power, bias or panel DCS state.
++ * This relies on the bootloader having left the panel powered on.
++ * Option cold: requires tested LAB and IBB regulator providers before use.
++ * Qualcomm MMSS/DPU/DSI might still defer on other clock/IOMMU providers.
++ */
++&mdss {
++    status = "okay";
++};
++&mdp {
++    status = "okay";
++};
++&mdss_dsi0_phy {
++    status = "okay";
++};
++&tlmm {
++    h918_dsi_te_default: h918-dsi-te-default-state {
++        pins = "gpio10";
++        function = "mdp_vsync";
++        bias-pull-down;
++        drive-strength = <2>;
++    };
++};
++&mdss_dsi0 {
++    status = "okay";
++    pinctrl-names = "default";
++    pinctrl-0 = <&h918_dsi_te_default>;
++    h918_sw49407: panel@0 {
++        compatible = "lg,sw49407-dsc";
++        reg = <0>;
++        reset-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
++        vddio-gpios = <&tlmm 69 GPIO_ACTIVE_HIGH>;
++        vpnl-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>;
++        /* H918 downstream panel TE is TLMM GPIO10. TODO pinctrl TE. */
++        h918,preserve-bootloader-panel;
++        port {
++            h918_sw49407_in: endpoint {
++                remote-endpoint = <&mdss_dsi0_out>;
++            };
++        };
++    };
++};
++&mdss_dsi0_out {
++    remote-endpoint = <&h918_sw49407_in>;
++};
++&mdss_dsi1 { status = "disabled"; };
++&mdss_dsi1_phy { status = "disabled"; };
++&mdss_hdmi { status = "disabled"; };
++&mdss_hdmi_phy { status = "disabled"; };
++&gpu { status = "disabled"; };
++/* H918-UFS3B: retain the established display/USB baseline. */
++
++
++/* H918-GPU19: Adreno 530 mainline bring-up */
++&gpu {
++    status = "okay";
++};
++
++&gpu_zap_shader {
++    firmware-name = "qcom/a530_zap.mdt";
++};
++
++
++/* H918-GPU21: experimental Adreno 530 VDD_GFX supply */
++
++&pmi8994_spmi_regulators {
++    h918_vdd_gfx: s2 {
++        regulator-name = "h918-vdd-gfx";
++        regulator-min-microvolt = <1015000>;
++        regulator-max-microvolt = <1015000>;
++    };
++};
++
++&mmcc {
++    vdd-gfx-supply = <&h918_vdd_gfx>;
++};
++
++
++/* H918-WLED-MAIN: stock main LCD uses PMI8994 WLED */
++&pmi8994_wled {
++    status = "okay";
++
++    qcom,num-strings = <3>;
++    qcom,enabled-strings = <0 1 2>;
++    qcom,current-limit-microamp = <20000>;
++    qcom,switching-freq = <600>;
++
++    default-brightness = <1024>;
++};
++
++
++/* H918-LM3697-2C: Second Screen backlight, preserve bootloader state.
++ * Deliberately no GPIO, reset or HVLED output remap until cold init is ready.
++ * Main display is driven independently by PMI8994 WLED.
++ */
++&blsp1_i2c6 {
++    status = "okay";
++
++    h918_second_bl: backlight@36 {
++        compatible = "lge,h918-second-screen-lm3697";
++        reg = <0x36>;
++    };
++};
+diff --git a/drivers/clk/qcom/clk-rcg2.c b/drivers/clk/qcom/clk-rcg2.c
+index c44c51d86..5a54f405b 100644
+--- a/drivers/clk/qcom/clk-rcg2.c
++++ b/drivers/clk/qcom/clk-rcg2.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/string.h>
+ #include <linux/bitops.h>
+ #include <linux/err.h>
+ #include <linux/bug.h>
+@@ -1077,6 +1078,23 @@ static int clk_byte2_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	div = DIV_ROUND_UP((2 * parent_rate), rate) - 1;
+ 	div = min_t(u32, div, mask);
+ 
++	/* H918-BYTE2-UNITY-TOL
++	 * The PHY byte clock can be a few Hz above the
++	 * requested rate due to PLL quantization.
++	 *
++	 * Avoid switching the MMCC HID divider from
++	 * unity (1) to 2/3 (2) for this tiny difference.
++	 */
++	if (!strcmp(clk_hw_get_name(hw), "byte0_clk_src") &&
++	    parent_rate >= rate &&
++	    parent_rate - rate <= 1000 &&
++	    div != 1) {
++		pr_err("H918-BYTE2: req=%lu parent=%lu old_div=%lu new_div=1\n",
++		       rate, parent_rate, div);
++		div = 1;
++	}
++
++
+ 	f.pre_div = div;
+ 
+ 	regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, &cfg);
+@@ -1129,10 +1147,52 @@ static int clk_pixel_determine_rate(struct clk_hw *hw,
+ 	int delta = 100000;
+ 	const struct frac_entry *frac = frac_table_pixel;
+ 
+-	for (; frac->num; frac++) {
++	
++    /* H918-PCLK-TRACE */
++    pr_err("H918-PCLK: clock=%s request=%lu parent=%s parent_rate=%lu\n",
++           clk_hw_get_name(hw),
++           req->rate,
++           req->best_parent_hw ?
++               clk_hw_get_name(req->best_parent_hw) : "none",
++           req->best_parent_hw ?
++               clk_hw_get_rate(req->best_parent_hw) : 0UL);
++
++    for (; frac->num; frac++) {
++
+ 		request = (req->rate * frac->den) / frac->num;
+ 
+ 		src_rate = clk_hw_round_rate(req->best_parent_hw, request);
++
++		/* H918-PCLK-TOLERANCE-FIX
++		 * The parent divider may round down by an entire
++		 * divider step when its existing rate exceeds the
++		 * requested rate by only a few Hz.
++		 *
++		 * Retry within the tolerance already accepted by
++		 * clk_pixel_determine_rate().
++		 */
++		if (src_rate < request - delta ||
++		    src_rate > request + delta) {
++			long retry;
++
++			retry = clk_hw_round_rate(req->best_parent_hw,
++						  request + delta);
++
++			if (retry >= 0 &&
++			    (unsigned long)retry >= request - delta &&
++			    (unsigned long)retry <= request + delta) {
++				pr_err("H918-PCLK: tolerance retry accepted: target=%lu parent=%ld\n",
++				       request, retry);
++				src_rate = retry;
++			}
++		}
++
++        pr_err("H918-PCLK: ratio=%u/%u target_parent=%lu rounded_parent=%ld\n",
++               (unsigned int)frac->num,
++               (unsigned int)frac->den,
++               request,
++               (long)src_rate);
++
+ 		if ((src_rate < (request - delta)) ||
+ 			(src_rate > (request + delta)))
+ 			continue;
+@@ -1142,7 +1202,10 @@ static int clk_pixel_determine_rate(struct clk_hw *hw,
+ 		return 0;
+ 	}
+ 
+-	return -EINVAL;
++
++    pr_err("H918-PCLK: ALL DIVIDERS REJECTED\n");
++    return -EINVAL;
++
+ }
+ 
+ static int clk_pixel_set_rate(struct clk_hw *hw, unsigned long rate,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 0a6be69a3..531da2bdf 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -686,10 +686,19 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
+ 		 */
+ 		WARN(topology->num_intf > 2,
+ 		     "DSC topology cannot support more than 2 interfaces\n");
+-		if (topology->num_intf >= 2 || dpu_kms->catalog->dsc_count >= 2)
++		if (topology->num_intf >= 2 ||
++		    (dpu_kms->catalog->dsc_count >= 2 && dsc->slice_count >= 2))
+ 			topology->num_dsc = 2;
+ 		else
+ 			topology->num_dsc = 1;
++
++		/* H918-TOPO17 */
++		pr_err("H918-TOPO17: intf=%d available_dsc=%d slices=%u selected_dsc=%d\n",
++		       (int)topology->num_intf,
++		       (int)dpu_kms->catalog->dsc_count,
++		       dsc->slice_count,
++		       (int)topology->num_dsc);
++
+ 	}
+ 
+ 	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
+@@ -1992,7 +2001,19 @@ static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
+ 				     u32 common_mode,
+ 				     u32 initial_lines)
+ {
+-	if (hw_dsc->ops.dsc_config)
++	
++	/* H918-DSC16: encoder routing */
++	pr_err_once(
++		"H918-DSC16-ROUTE: dsc=%d pp=%d config=%d thresh=%d pp_setup=%d pp_enable=%d flush=%d\n",
++		hw_dsc->idx - DSC_0,
++		hw_pp->idx - PINGPONG_0,
++		!!hw_dsc->ops.dsc_config,
++		!!hw_dsc->ops.dsc_config_thresh,
++		!!hw_pp->ops.setup_dsc,
++		!!hw_pp->ops.enable_dsc,
++		!!ctl->ops.update_pending_flush_dsc);
++
++if (hw_dsc->ops.dsc_config)
+ 		hw_dsc->ops.dsc_config(hw_dsc, dsc, common_mode, initial_lines);
+ 
+ 	if (hw_dsc->ops.dsc_config_thresh)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+index 45079ee59..3d4819c7e 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
++#include <linux/printk.h>
++#include <linux/atomic.h>
+ #include <linux/delay.h>
+ #include <linux/string_choices.h>
+ #include "dpu_encoder_phys.h"
+@@ -84,6 +86,12 @@ static void _dpu_encoder_phys_cmd_update_intf_cfg(
+ 		phys_enc->hw_intf->ops.program_intf_cmd_cfg(phys_enc->hw_intf, &cmd_mode_cfg);
+ }
+ 
++
++/* H918-DPU-IRQ-TRACE */
++static atomic_t h918_ppdone_hits = ATOMIC_INIT(0);
++static atomic_t h918_rdptr_hits = ATOMIC_INIT(0);
++static atomic_t h918_ctlstart_hits = ATOMIC_INIT(0);
++
+ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
+ {
+ 	struct dpu_encoder_phys *phys_enc = arg;
+@@ -94,7 +102,15 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
+ 	if (!phys_enc->hw_pp)
+ 		return;
+ 
++	
+ 	DPU_ATRACE_BEGIN("pp_done_irq");
++
++	if (atomic_inc_return(&h918_ppdone_hits) <= 4)
++		pr_err("H918-DPU: PP_DONE irq=%d hits=%d pending=%d\\n",
++		       phys_enc->irq[INTR_IDX_PINGPONG],
++		       atomic_read(&h918_ppdone_hits),
++		       atomic_read(&phys_enc->pending_kickoff_cnt));
++
+ 	/* notify all synchronous clients first, then asynchronous clients */
+ 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
+ 
+@@ -116,7 +132,14 @@ static void dpu_encoder_phys_cmd_te_rd_ptr_irq(void *arg)
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 	struct dpu_encoder_phys_cmd *cmd_enc;
+ 
++	
+ 	DPU_ATRACE_BEGIN("rd_ptr_irq");
++
++	if (atomic_inc_return(&h918_rdptr_hits) <= 4)
++		pr_err("H918-DPU: RDPTR irq=%d hits=%d\\n",
++		       phys_enc->irq[INTR_IDX_RDPTR],
++		       atomic_read(&h918_rdptr_hits));
++
+ 	cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+ 
+ 	dpu_encoder_vblank_callback(phys_enc->parent, phys_enc);
+@@ -130,8 +153,15 @@ static void dpu_encoder_phys_cmd_ctl_start_irq(void *arg)
+ {
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 
++	
+ 	DPU_ATRACE_BEGIN("ctl_start_irq");
+ 
++	if (atomic_inc_return(&h918_ctlstart_hits) <= 4)
++		pr_err("H918-DPU: CTL START irq=%d hits=%d\\n",
++		       phys_enc->irq[INTR_IDX_CTL_START],
++		       atomic_read(&h918_ctlstart_hits));
++
++
+ 	atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
+ 
+ 	/* Signal any waiting ctl start interrupt */
+@@ -161,6 +191,19 @@ static void dpu_encoder_phys_cmd_atomic_mode_set(
+ 		phys_enc->irq[INTR_IDX_RDPTR] = phys_enc->hw_pp->caps->intr_rdptr;
+ 
+ 	phys_enc->irq[INTR_IDX_UNDERRUN] = phys_enc->hw_intf->cap->intr_underrun;
++
++	/* H918-IRQ-MAP14 */
++	pr_err("H918-MAP14: pp=%d name=%s base=%#x cap_done=%d cap_rdptr=%d irq_done=%d irq_rdptr=%d ctl=%d intf=%d\n",
++	       phys_enc->hw_pp->idx - PINGPONG_0,
++	       phys_enc->hw_pp->caps->name,
++	       phys_enc->hw_pp->caps->base,
++	       phys_enc->hw_pp->caps->intr_done,
++	       phys_enc->hw_pp->caps->intr_rdptr,
++	       phys_enc->irq[INTR_IDX_PINGPONG],
++	       phys_enc->irq[INTR_IDX_RDPTR],
++	       phys_enc->hw_ctl->idx - CTL_0,
++	       phys_enc->hw_intf->idx - INTF_0);
++
+ }
+ 
+ static int _dpu_encoder_phys_cmd_handle_ppdone_timeout(
+@@ -177,7 +220,46 @@ static int _dpu_encoder_phys_cmd_handle_ppdone_timeout(
+ 
+ 	drm_enc = phys_enc->parent;
+ 
++	
+ 	cmd_enc->pp_timeout_report_cnt++;
++
++	/* H918-FRAME-SNAPSHOT13 */
++	{
++		static atomic_t samples = ATOMIC_INIT(0);
++
++		if (atomic_inc_return(&samples) <= 5) {
++			struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
++			int started = -1;
++			int line = -1;
++			u32 flush = 0;
++
++			if (ctl->ops.is_started)
++				started = ctl->ops.is_started(ctl);
++
++			if (ctl->ops.get_flush_register)
++				flush = ctl->ops.get_flush_register(ctl);
++
++			if (phys_enc->hw_pp->ops.get_line_count)
++				line = phys_enc->hw_pp->ops.get_line_count(
++					phys_enc->hw_pp);
++
++			pr_err("H918-FRAME: TIMEOUT ctl=%d pp=%d ctl_irq=%d pp_irq=%d started=%d flush=%#x line=%d pending=%d\n",
++			       ctl->idx - CTL_0,
++			       phys_enc->hw_pp->idx - PINGPONG_0,
++			       phys_enc->irq[INTR_IDX_CTL_START],
++			       phys_enc->irq[INTR_IDX_PINGPONG],
++			       started, flush, line,
++			       atomic_read(&phys_enc->pending_kickoff_cnt));
++		}
++	}
++
++
++	pr_err_ratelimited("H918-DPU: TIMEOUT ctl=%d rdptr=%d ppdone=%d pending=%d\\n",
++			   atomic_read(&h918_ctlstart_hits),
++			   atomic_read(&h918_rdptr_hits),
++			   atomic_read(&h918_ppdone_hits),
++			   atomic_read(&phys_enc->pending_kickoff_cnt));
++
+ 	if (cmd_enc->pp_timeout_report_cnt == PP_TIMEOUT_MAX_TRIALS) {
+ 		frame_event |= DPU_ENCODER_FRAME_EVENT_PANEL_DEAD;
+ 		do_log = true;
+@@ -200,8 +282,16 @@ static int _dpu_encoder_phys_cmd_handle_ppdone_timeout(
+ 			  cmd_enc->pp_timeout_report_cnt,
+ 			  atomic_read(&phys_enc->pending_kickoff_cnt));
+ 		msm_disp_snapshot_state(drm_enc->dev);
+-		dpu_core_irq_unregister_callback(phys_enc->dpu_kms,
++		/* H918-VBLANK22B: preserve active vblank IRQ ownership. */
++		if (phys_enc->vblank_refcount > 0) {
++			pr_warn("H918-VBLANK22B: retaining RDPTR irq=%u refcount=%d after PP timeout\n",
++				phys_enc->irq[INTR_IDX_RDPTR],
++				phys_enc->vblank_refcount);
++		} else {
++			dpu_core_irq_unregister_callback(
++				phys_enc->dpu_kms,
+ 				phys_enc->irq[INTR_IDX_RDPTR]);
++		}
+ 	}
+ 
+ 	atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
+@@ -303,6 +393,8 @@ static int dpu_encoder_phys_cmd_control_vblank_irq(
+ 
+ static void dpu_encoder_phys_cmd_irq_enable(struct dpu_encoder_phys *phys_enc)
+ {
++	pr_info_once("H918-VBLANK22B: patched vblank IRQ handling active\n");
++
+ 	trace_dpu_enc_phys_cmd_irq_enable(DRMID(phys_enc->parent),
+ 					  phys_enc->hw_pp->idx - PINGPONG_0,
+ 					  phys_enc->vblank_refcount);
+@@ -378,7 +470,16 @@ static void dpu_encoder_phys_cmd_tearcheck_config(
+ 	 * vsync_count is ratio of MDP VSYNC clock frequency to LCD panel
+ 	 * frequency divided by the no. of rows (lines) in the LCDpanel.
+ 	 */
++	
+ 	vsync_hz = dpu_kms_get_clk_rate(dpu_kms, "vsync");
++
++	pr_err("H918-DPU: TE config vsync=%lu has_intf_te=%d pp_irq=%d rdptr_irq=%d vtotal=%d\\n",
++	       vsync_hz,
++	       phys_enc->has_intf_te,
++	       phys_enc->irq[INTR_IDX_PINGPONG],
++	       phys_enc->irq[INTR_IDX_RDPTR],
++	       mode->vtotal);
++
+ 	if (!vsync_hz) {
+ 		DPU_DEBUG_CMDENC(cmd_enc, "invalid - no vsync clock\n");
+ 		return;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+index e8729fe1c..1ca90cb82 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/delay.h>
+ 
+ #include <drm/drm_managed.h>
+@@ -93,6 +94,16 @@ static inline u32 dpu_hw_ctl_get_flush_register(struct dpu_hw_ctl *ctx)
+ 
+ static inline void dpu_hw_ctl_trigger_start(struct dpu_hw_ctl *ctx)
+ {
++
++	/* H918-CTL-TRACE13 */
++	static atomic_t h918_starts = ATOMIC_INIT(0);
++
++	if (atomic_inc_return(&h918_starts) <= 8)
++		pr_err("H918-CTL: START ctl=%d pending=%#x old_start=%#x\n",
++		       ctx->idx - CTL_0,
++		       ctx->pending_flush_mask,
++		       DPU_REG_READ(&ctx->hw, CTL_START));
++
+ 	trace_dpu_hw_ctl_trigger_start(ctx->pending_flush_mask,
+ 				       dpu_hw_ctl_get_flush_register(ctx));
+ 	DPU_REG_WRITE(&ctx->hw, CTL_START, 0x1);
+@@ -182,6 +193,16 @@ static inline void dpu_hw_ctl_trigger_flush_v1(struct dpu_hw_ctl *ctx)
+ 
+ static inline void dpu_hw_ctl_trigger_flush(struct dpu_hw_ctl *ctx)
+ {
++
++	/* H918-CTL-TRACE13 */
++	static atomic_t h918_flushes = ATOMIC_INIT(0);
++
++	if (atomic_inc_return(&h918_flushes) <= 8)
++		pr_err("H918-CTL: FLUSH ctl=%d pending=%#x old_flush=%#x\n",
++		       ctx->idx - CTL_0,
++		       ctx->pending_flush_mask,
++		       DPU_REG_READ(&ctx->hw, CTL_FLUSH));
++
+ 	trace_dpu_hw_ctl_trigger_pending_flush(ctx->pending_flush_mask,
+ 				     dpu_hw_ctl_get_flush_register(ctx));
+ 	DPU_REG_WRITE(&ctx->hw, CTL_FLUSH, ctx->pending_flush_mask);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.c
+index 3a149caa7..b61f3df4d 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.c
+@@ -122,7 +122,18 @@ static void dpu_hw_dsc_config(struct dpu_hw_dsc *hw_dsc,
+ 	data |= dsc->rc_quant_incr_limit1 << 9;
+ 	data |= dsc->rc_quant_incr_limit0 << 4;
+ 	data |= dsc->rc_edge_factor;
+-	DPU_REG_WRITE(c, DSC_RC, data);
++	
++	/* H918-DSC16: hardware register readback */
++	pr_err_once(
++		"H918-DSC16-HW: dsc=%d mode=%#x enc=%#x picture=%#x slice=%#x chunk=%#x\n",
++		hw_dsc->idx - DSC_0,
++		DPU_REG_READ(c, DSC_COMMON_MODE),
++		DPU_REG_READ(c, DSC_ENC),
++		DPU_REG_READ(c, DSC_PICTURE),
++		DPU_REG_READ(c, DSC_SLICE),
++		DPU_REG_READ(c, DSC_CHUNK_SIZE));
++
++DPU_REG_WRITE(c, DSC_RC, data);
+ }
+ 
+ static void dpu_hw_dsc_config_thresh(struct dpu_hw_dsc *hw_dsc,
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 78f0fd259..afc2c0f4c 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+@@ -383,22 +384,22 @@ int msm_dsi_runtime_resume(struct device *dev)
+ int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
+ {
+ 	unsigned long byte_intf_clk_rate;
+-	long rounded_byte_clk_rate;
+ 	int ret;
+ 
+-	rounded_byte_clk_rate = clk_round_rate(msm_host->byte_clk,
+-					       msm_host->byte_clk_rate);
+-	if (rounded_byte_clk_rate < 0) {
+-		pr_err("%s: failed to round byte clock rate, %ld\n",
+-		       __func__, rounded_byte_clk_rate);
+-		return rounded_byte_clk_rate;
+-	}
+-
+-	msm_host->byte_clk_rate = rounded_byte_clk_rate;
++	/* Keep the computed byte clock rate.  Rounding before the PHY PLL
++	 * parent is established can return the XO fallback rate (19.2 MHz).
++	 */
+ 
+ 	DBG("Set clk rates: pclk=%lu, byteclk=%lu",
+ 	    msm_host->pixel_clk_rate, msm_host->byte_clk_rate);
+ 
++	pr_err("H918-BYTE PRE req=%lu round=%ld plus1000=%ld actual=%lu\n",
++	       msm_host->byte_clk_rate,
++	       clk_round_rate(msm_host->byte_clk,
++			      msm_host->byte_clk_rate),
++	       clk_round_rate(msm_host->byte_clk,
++			      msm_host->byte_clk_rate + 1000),
++	       clk_get_rate(msm_host->byte_clk));
+ 	ret = dev_pm_opp_set_rate(&msm_host->pdev->dev,
+ 				  msm_host->byte_clk_rate);
+ 	if (ret) {
+@@ -406,12 +407,44 @@ int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
+ 		return ret;
+ 	}
+ 
++	
++	/* H918-DSI-CLOCK-TRACE */
++	{
++		long rounded = clk_round_rate(msm_host->pixel_clk,
++					     msm_host->pixel_clk_rate);
++
++		pr_err("H918-DSI: pixel_requested=%lu byte_requested=%lu pixel_rounded=%ld pixel_current=%lu\\n",
++		       msm_host->pixel_clk_rate,
++		       msm_host->byte_clk_rate,
++		       rounded,
++		       clk_get_rate(msm_host->pixel_clk));
++
++		pr_err("H918-DSI: lanes=%u format=%d DSC=%d DSC_bpp_raw=%u\\n",
++		       msm_host->lanes,
++		       msm_host->format,
++		       !!msm_host->dsc,
++		       msm_host->dsc ? msm_host->dsc->bits_per_pixel : 0);
++
++		if (msm_host->mode)
++			pr_err("H918-DSI: mode=%dx%d clock=%d kHz htotal=%d vtotal=%d\\n",
++			       msm_host->mode->hdisplay,
++			       msm_host->mode->vdisplay,
++			       msm_host->mode->clock,
++			       msm_host->mode->htotal,
++			       msm_host->mode->vtotal);
++	}
++	pr_err("H918-BYTE AFTER_OPP byte=%lu pixel=%lu\n",
++	       clk_get_rate(msm_host->byte_clk),
++	       clk_get_rate(msm_host->pixel_clk));
+ 	ret = clk_set_rate(msm_host->pixel_clk, msm_host->pixel_clk_rate);
+ 	if (ret) {
+ 		pr_err("%s: Failed to set rate pixel clk, %d\n", __func__, ret);
+ 		return ret;
+ 	}
+ 
++	pr_err("H918-BYTE AFTER_PIXEL byte=%lu pixel=%lu\n",
++	       clk_get_rate(msm_host->byte_clk),
++	       clk_get_rate(msm_host->pixel_clk));
+ 	if (msm_host->byte_intf_clk) {
+ 		byte_intf_clk_rate = msm_host->byte_clk_rate;
+ 		if (msm_host->byte_intf_clk_div_2)
+@@ -1126,6 +1159,34 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ 			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
+ 			DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(mode->vdisplay));
+ 	}
++
++	/* H918-DSI-TRACE15 */
++	if (msm_host->dsc) {
++		const struct drm_dsc_config *dsc = msm_host->dsc;
++
++		pr_err("H918-DSI-DSC: pic=%ux%u slice=%ux%u chunk=%u bpp=%u\n",
++		       dsc->pic_width, dsc->pic_height,
++		       dsc->slice_width, dsc->slice_height,
++		       dsc->slice_chunk_size,
++		       dsc->bits_per_pixel);
++	}
++
++	
++	/* H918-DSC16: DSI compression register readback */
++	pr_err_once(
++		"H918-DSC16-DSI: comp=%#x comp2=%#x stream_ctrl=%#x stream_total=%#x fifo=%#x\n",
++		dsi_read(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL),
++		dsi_read(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL2),
++		dsi_read(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL),
++		dsi_read(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL),
++		dsi_read(msm_host, REG_DSI_FIFO_STATUS));
++
++pr_err("H918-DSI-STREAM: flags=%#lx ctrl=%#x word_ctrl=%#x total=%#x\n",
++	       (unsigned long)msm_host->mode_flags,
++	       dsi_read(msm_host, REG_DSI_CTRL),
++	       dsi_read(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL),
++	       dsi_read(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL));
++
+ }
+ 
+ static void dsi_sw_reset(struct msm_dsi_host *msm_host)
+@@ -1181,6 +1242,13 @@ static void dsi_op_mode_config(struct msm_dsi_host *msm_host,
+ 	}
+ 
+ 	dsi_write(msm_host, REG_DSI_CTRL, dsi_ctrl);
++
++	/* H918-DSI-TRACE15 */
++	pr_err("H918-DSI-OP: video=%d enable=%d ctrl=%#x status=%#x\n",
++	       video_mode, enable,
++	       dsi_read(msm_host, REG_DSI_CTRL),
++	       dsi_read(msm_host, REG_DSI_STATUS0));
++
+ }
+ 
+ static void dsi_set_tx_power_mode(int mode, struct msm_dsi_host *msm_host)
+@@ -1697,6 +1765,32 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
+ 	dsi_write(msm_host, REG_DSI_INTR_CTRL, isr);
+ 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+ 
++	/* H918-DSI-TRACE15 */
++	{
++		static atomic_t irq_count = ATOMIC_INIT(0);
++		static atomic_t mdp_count = ATOMIC_INIT(0);
++		static atomic_t dma_count = ATOMIC_INIT(0);
++		static atomic_t err_count = ATOMIC_INIT(0);
++		int n = atomic_inc_return(&irq_count);
++
++		if (isr & DSI_IRQ_CMD_MDP_DONE)
++			atomic_inc(&mdp_count);
++		if (isr & DSI_IRQ_CMD_DMA_DONE)
++			atomic_inc(&dma_count);
++		if (isr & DSI_IRQ_ERROR)
++			atomic_inc(&err_count);
++
++		if (n <= 32)
++			pr_err("H918-DSI-ISR: n=%d isr=%#x mdp=%d dma=%d err=%d status=%#x fifo=%#x\n",
++			       n, isr,
++			       atomic_read(&mdp_count),
++			       atomic_read(&dma_count),
++			       atomic_read(&err_count),
++			       dsi_read(msm_host, REG_DSI_STATUS0),
++			       dsi_read(msm_host, REG_DSI_FIFO_STATUS));
++	}
++
++
+ 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
+ 
+ 	if (isr & DSI_IRQ_ERROR)
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c
+index bc0f11bb7..d8157db8d 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c
+@@ -650,6 +650,35 @@ static int dsi_pll_14nm_postdiv_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	value = divider_get_val(rate, parent_rate, NULL, postdiv->width,
+ 				postdiv->flags);
+ 
++	/* H918-NDIV-CLOSEST
++	 * Correct near-exact N1/N2 divider selections.
++	 * The PLL's actual VCO rate may differ from the
++	 * requested rate by a few hundred Hz.
++	 */
++	if (rate && (postdiv->flags & CLK_DIVIDER_ONE_BASED) &&
++	    (shift == 0 || shift == 4)) {
++		unsigned int nearest;
++		unsigned long actual, error;
++
++		nearest = (parent_rate + rate / 2) / rate;
++
++		if (nearest >= 1 && nearest <= div_mask(width)) {
++			actual = DIV_ROUND_UP(parent_rate, nearest);
++
++			error = actual > rate ?
++				actual - rate : rate - actual;
++
++			if (error <= 1000 && value != nearest) {
++				pr_err("H918-NDIV: shift=%u req=%lu parent=%lu old=%u new=%u actual=%lu error=%lu\n",
++				       shift, rate, parent_rate,
++				       value, nearest, actual, error);
++
++				value = nearest;
++			}
++		}
++	}
++
++
+ 	spin_lock_irqsave(lock, flags);
+ 
+ 	val = readl(base + REG_DSI_14nm_PHY_CMN_CLK_CFG0);
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index c3111deaa..69f7a7e13 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -61,7 +61,8 @@ module_param(modeset, bool, 0600);
+  *    0: force single DRM device (bind display + GPU)
+  *    1: force separate DRM devices
+  */
+-static int separate_gpu_kms = -1;
++/* H918-GPU20: isolate Adreno bring-up from working DPU */
++static int separate_gpu_kms = 1;
+ MODULE_PARM_DESC(separate_gpu_kms,
+ 		 "Use separate DRM device for the GPU (-1=auto (default), 0=single DRM device, 1=separate DRM devices)");
+ module_param(separate_gpu_kms, int, 0400);
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 7a520b4d6..ed5f65312 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -1467,4 +1467,13 @@ config DRM_PANEL_XINPENG_XPP055C272
+ 	  Say Y here if you want to enable support for the Xinpeng
+ 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+ 	  system interfaces.
++
++config DRM_PANEL_LG_SW49407
++	tristate "LG V20 H918 SW49407 command-mode DSC panel (experimental)"
++	depends on OF && DRM_MIPI_DSI
++	select DRM_DISPLAY_HELPER
++	select DRM_DISPLAY_DSC_HELPER
++	help
++	  Experimental H918 SW49407 LCD with DSC and optional bootloader-state preservation.
++
+ endmenu
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index da5175909..a1636dfc4 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -141,3 +141,4 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
++obj-$(CONFIG_DRM_PANEL_LG_SW49407) += panel-lg-sw49407.o
+diff --git a/drivers/phy/qualcomm/phy-qcom-qusb2.c b/drivers/phy/qualcomm/phy-qcom-qusb2.c
+index fa1c2f2c6..29e106d51 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qusb2.c
++++ b/drivers/phy/qualcomm/phy-qcom-qusb2.c
+@@ -461,6 +461,7 @@ struct override_params {
+  * @mode: current PHY mode
+  */
+ struct qusb2_phy {
++	bool h918_usb26_ref_held;
+ 	struct phy *phy;
+ 	void __iomem *base;
+ 
+@@ -757,6 +758,12 @@ static int __maybe_unused qusb2_phy_runtime_resume(struct device *dev)
+ 	return ret;
+ }
+ 
++/* H918-USB26: independent diagnostic reference, not a clock mux override. */
++static void h918_usb26_ref_release(void *data)
++{
++	clk_disable_unprepare(data);
++}
++
+ static int qusb2_phy_init(struct phy *phy)
+ {
+ 	struct qusb2_phy *qphy = phy_get_drvdata(phy);
+@@ -889,6 +896,24 @@ static int qusb2_phy_init(struct phy *phy)
+ 		ret = -EBUSY;
+ 		goto disable_ref_clk;
+ 	}
++	if (of_machine_is_compatible("lg,h918")) {
++		int hold_ret = 0;
++
++		if (!qphy->h918_usb26_ref_held && qphy->ref_clk) {
++			hold_ret = clk_prepare_enable(qphy->ref_clk);
++			if (!hold_ret) {
++				hold_ret = devm_add_action_or_reset(phy->dev.parent,
++						 h918_usb26_ref_release, qphy->ref_clk);
++				if (!hold_ret)
++					qphy->h918_usb26_ref_held = true;
++			}
++		}
++		dev_info(&phy->dev,
++			 "H918-USB26: se=%d ref_held=%d ret=%d pll=%#x powerdown=%#x\n",
++			 qphy->has_se_clk_scheme, qphy->h918_usb26_ref_held,
++			 hold_ret, readb(qphy->base + cfg->regs[QUSB2PHY_PLL_STATUS]),
++			 readl(qphy->base + cfg->regs[QUSB2PHY_PORT_POWERDOWN]));
++	}
+ 	qphy->phy_initialized = true;
+ 
+ 	return 0;
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index 189f5447a..8c75b8e8f 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -531,6 +531,47 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ 			  PIPE_UTMI_CLK_DIS);
+ }
+ 
++/* H918-USB25: experimental USB2-only QSCRATCH diagnostic/resync.
++ * NOTE: temporary bring-up interface, not for upstream submission.
++ */
++static ssize_t h918_utmi_pipe_show(struct device *dev,
++                                  struct device_attribute *attr, char *buf)
++{
++    struct dwc3_qcom *qcom = dev_get_drvdata(dev);
++
++    if (!qcom || !qcom->qscratch_base)
++        return -ENODEV;
++
++    return sysfs_emit(buf, "0x%08x\n",
++                      readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG));
++}
++
++static ssize_t h918_utmi_pipe_store(struct device *dev,
++                                   struct device_attribute *attr,
++                                   const char *buf, size_t count)
++{
++    struct dwc3_qcom *qcom = dev_get_drvdata(dev);
++    u32 before, after;
++
++    if (!sysfs_streq(buf, "1"))
++        return -EINVAL;
++    if (!qcom || !qcom->qscratch_base)
++        return -ENODEV;
++    if (!device_property_read_bool(dev, "qcom,select-utmi-as-pipe-clk"))
++        return -EOPNOTSUPP;
++    if (qcom->is_suspended)
++        return -EBUSY;
++
++    before = readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG);
++    dwc3_qcom_select_utmi_clk(qcom);
++    after = readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG);
++    dev_info(dev, "H918-USB25: UTMI resync QSCRATCH_GENERAL_CFG %08x -> %08x\n",
++             before, after);
++    return count;
++}
++
++static DEVICE_ATTR_RW(h918_utmi_pipe);
++
+ static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
+ 				 const char *name)
+ {
+@@ -822,6 +863,14 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_forbid(dev);
+ 
++	/* H918-USB25: optional diagnostic sysfs control; do not fail probe. */
++	ret = device_create_file(dev, &dev_attr_h918_utmi_pipe);
++	if (ret)
++		dev_warn(dev, "H918-USB25: sysfs diagnostic unavailable: %d\n", ret);
++	else
++		dev_info(dev, "H918-USB25: QSCRATCH initial general_cfg=%08x\n",
++			 readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG));
++
+ 	return 0;
+ 
+ interconnect_exit:
+@@ -846,6 +895,8 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	int i;
+ 
++	/* H918-USB25: no sysfs callback after device teardown. */
++	device_remove_file(dev, &dev_attr_h918_utmi_pipe);
+ 	of_platform_depopulate(&pdev->dev);
+ 	platform_device_put(qcom->dwc3);
+ 
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index a76f669a7..e627a3dec 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -3049,8 +3049,17 @@ static int __dwc3_gadget_start(struct dwc3 *dwc)
+ 	ret = __dwc3_gadget_ep_enable(dep, DWC3_DEPCFG_ACTION_INIT);
+ 	if (ret) {
+ 		dev_err(dwc->dev, "failed to enable %s\n", dep->name);
++		/* H918-USB25: record EP0 failure without changing DWC3 flow. */
++		dev_warn(dwc->dev,
++			 "H918-USB25: ep0out ret=%d DCTL=%08x DSTS=%08x GCTL=%08x USB2PHY=%08x DEPCMD0=%08x\n",
++			 ret, dwc3_readl(dwc, DWC3_DCTL),
++			 dwc3_readl(dwc, DWC3_DSTS),
++			 dwc3_readl(dwc, DWC3_GCTL),
++			 dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)),
++			 dwc3_readl(dwc, DWC3_DEPCMD(0)));
+ 		goto err0;
+ 	}
++	dev_info(dwc->dev, "H918-USB25: ep0out configured successfully\n");
+ 
+ 	dep = dwc->eps[1];
+ 	dep->flags = 0;
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index dbf4ca23a..b55508ae9 100644
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -532,3 +532,13 @@ config BACKLIGHT_LED
+ endif # BACKLIGHT_CLASS_DEVICE
+ 
+ endmenu
++
++config BACKLIGHT_H918_SECOND
++    tristate "LG V20 H918 LM3697 Second Screen backlight (preserve boot state)"
++    depends on I2C && BACKLIGHT_CLASS_DEVICE
++    select REGMAP_I2C
++    help
++      Experiment for the LG V20 H918 Second Screen backlight.
++      Reads the bootloader-initialized LM3697 without resetting it, and
++      controls only bank A brightness and its enable bit. For the current
++      preserved-bootloader-state bring-up only; does not do cold init.
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index 34469711c..512d2bcf5 100644
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -64,3 +64,5 @@ obj-$(CONFIG_BACKLIGHT_WM831X)		+= wm831x_bl.o
+ obj-$(CONFIG_BACKLIGHT_ARCXCNN) 	+= arcxcnn_bl.o
+ obj-$(CONFIG_BACKLIGHT_RAVE_SP)		+= rave-sp-backlight.o
+ obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
++
++obj-$(CONFIG_BACKLIGHT_H918_SECOND) += h918_second_bl.o

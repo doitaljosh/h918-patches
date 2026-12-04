@@ -1,0 +1,51 @@
+Subject: [H918 IPA02A] dmaengine: expose BAM immediate command descriptors
+
+Adapted to the supplied H918 7.4-rc3 source from Sireesh Kodali's
+immediate-command work, resubmitted by Nickolay Goppen on 2026-11-15.
+Reference: https://lists.openwall.net/linux-kernel/2026/11/15/798
+Reference: https://lists.openwall.net/linux-kernel/2026/11/15/799
+
+No DT or Kconfig changes. Existing DMA_PREP_CMD behavior takes precedence.
+No IPA hardware is enabled by this patch. DMA flag and descriptor bit are
+independent: DMA_PREP_IMM_CMD is bit 10; BAM IMM is descriptor bit 8.
+
+diff --git a/include/linux/dmaengine.h b/include/linux/dmaengine.h
+--- a/include/linux/dmaengine.h
++++ b/include/linux/dmaengine.h
+@@ -200,6 +200,8 @@
+  *  transaction is marked with DMA_PREP_REPEAT will cause the new transaction
+  *  to never be processed and stay in the issued queue forever. The flag is
+  *  ignored if the previous transaction is not a repeated transaction.
++ * @DMA_PREP_IMM_CMD: prepare an immediate hardware command rather than a
++ *  regular data transfer or register command.
+  */
+ enum dma_ctrl_flags {
+ 	DMA_PREP_INTERRUPT = (1 << 0),
+@@ -212,6 +214,7 @@
+ 	DMA_PREP_CMD = (1 << 7),
+ 	DMA_PREP_REPEAT = (1 << 8),
+ 	DMA_PREP_LOAD_EOT = (1 << 9),
++	DMA_PREP_IMM_CMD = (1 << 10),
+ };
+ 
+ /**
+diff --git a/drivers/dma/qcom/bam_dma.c b/drivers/dma/qcom/bam_dma.c
+--- a/drivers/dma/qcom/bam_dma.c
++++ b/drivers/dma/qcom/bam_dma.c
+@@ -59,6 +59,7 @@
+ #define DESC_FLAG_EOB BIT(13)
+ #define DESC_FLAG_NWD BIT(12)
+ #define DESC_FLAG_CMD BIT(11)
++#define DESC_FLAG_IMM BIT(8)
+ 
+ struct bam_async_desc {
+ 	struct virt_dma_desc vd;
+@@ -714,6 +715,8 @@
+ 		do {
+ 			if (flags & DMA_PREP_CMD)
+ 				desc->flags |= cpu_to_le16(DESC_FLAG_CMD);
++			else if (flags & DMA_PREP_IMM_CMD)
++				desc->flags |= cpu_to_le16(DESC_FLAG_IMM);
+ 
+ 			desc->addr = cpu_to_le32(sg_dma_address(sg) +
+ 						 curr_offset);

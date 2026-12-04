@@ -1,0 +1,186 @@
+diff --git a/drivers/usb/misc/h918-anx7688-diag.c b/drivers/usb/misc/h918-anx7688-diag.c
+--- a/drivers/usb/misc/h918-anx7688-diag.c
++++ b/drivers/usb/misc/h918-anx7688-diag.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* H918 USBC02: bounded, explicitly triggered ANX7688 communication test.
+  * Register definitions and sequencing: LG vendor anx7688_mi1.h/core.c.
+- * No firmware writes, VBUS boost, VCONN, role changes or PD policy.
++ * No EEPROM writes, VBUS boost, VCONN, role changes or PD policy.
+  */
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
+@@ -9,6 +9,7 @@
+ #include <linux/device.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -147,7 +148,7 @@
+ }
+ static DEVICE_ATTR_RO(cable_levels);
+ 
+-/* USBC03: observe firmware-reported CC and requested roles. No policy writes.
++/* USBC03A: observe firmware-reported CC and requested roles. Optional IRQ acknowledgement only.
+  * IVBUS_STATUS is the firmware's source request, NOT measured VBUS.
+  */
+ static const char *anx_cc_name(unsigned int cc)
+@@ -163,14 +164,17 @@
+ 	}
+ }
+ 
+-static ssize_t monitor_store(struct device *dev, struct device_attribute *attr,
+-			     const char *buf, size_t count)
++static ssize_t anx_monitor(struct device *dev, const char *buf, size_t count,
++			   bool acknowledge)
+ {
+ 	struct h918_anx *a = dev_get_drvdata(dev);
+ 	struct i2c_client *c = a->client;
+ 	unsigned int seconds, i, n;
++	unsigned long deadline;
+ 	int ret, err, boot, hi, lo, pid;
+-	int v[7], prev[7] = { -1, -1, -1, -1, -1, -1, -1 };
++	int v[9], prev[5] = { -1, -1, -1, -1, -1 };
++	int prev_candidate = -1, candidate;
++	bool event;
+ 	unsigned int cc1, cc2;
+ 	const char *orientation;
+ 
+@@ -181,7 +185,7 @@
+ 		return -ERANGE;
+ 	if (!mutex_trylock(&a->lock))
+ 		return -EBUSY;
+-	dev_info(dev, "USBC03 monitor start duration=%us off cdet=%d alert=%d\n",
++	dev_info(dev, "USBC03A monitor start duration=%us off cdet=%d alert=%d\n",
+ 		 seconds, gpiod_get_raw_value_cansleep(a->cdet),
+ 		 gpiod_get_raw_value_cansleep(a->alert));
+ 	ret = anx_on(a);
+@@ -205,15 +209,18 @@
+ 		ret = pid < 0 ? pid : -ENODEV;
+ 		goto out;
+ 	}
+-	dev_info(dev, "USBC03 FW=208b; observation only; no VBUS or role changes\n");
+-	for (i = 0; i < seconds * 10; i++) {
++	dev_info(dev, "USBC03A FW=208b; acknowledge=%u; no VBUS or role changes\n", acknowledge);
++	deadline = jiffies + seconds * HZ;
++	for (i = 0; time_before(jiffies, deadline); i++) {
+ 		v[0] = gpiod_get_raw_value_cansleep(a->cdet);
+ 		v[1] = gpiod_get_raw_value_cansleep(a->alert);
+-		v[2] = i2c_smbus_read_byte_data(c, 0x28); /* IRQ status, never clear */
++		v[2] = i2c_smbus_read_byte_data(c, 0x28); /* MI1 IRQ status */
+ 		v[3] = i2c_smbus_read_byte_data(c, 0x29); /* interface status */
+ 		v[4] = i2c_smbus_read_byte_data(c, 0x2a); /* CC status */
+ 		v[5] = i2c_smbus_read_byte_data(c, 0x40); /* analog status */
+-		v[6] = i2c_smbus_read_byte_data(c, 0x48); /* analog CC detail */
++		v[6] = i2c_smbus_read_byte_data(c, 0x48); /* live Rd/Ra comparators */
++		v[7] = i2c_smbus_read_byte_data(c, 0x0d); /* live Rp comparators */
++		v[8] = i2c_smbus_read_byte_data(c, 0x4f); /* external IRQ source */
+ 		for (n = 0; n < ARRAY_SIZE(v); n++) {
+ 			if (v[n] < 0) {
+ 				ret = v[n];
+@@ -229,11 +236,53 @@
+ 			orientation = "CC1";
+ 		else if ((cc2 == 1 || cc2 == 4 || cc2 == 8 || cc2 == 12) && (cc1 == 0 || cc1 == 2))
+ 			orientation = "CC2";
+-		if (memcmp(v, prev, sizeof(v)) || !(i % 50)) {
+-			dev_info(dev, "USBC03 sample=%u cdet=%d alert=%d irq=%02x intf=%02x cc=%02x CC1=%s CC2=%s orient=%s data-bit=%s source-request=%u vconn-request=%u analog=%02x cc-detail=%02x\n",
+-				 i, v[0], v[1], v[2], v[3], v[4], anx_cc_name(cc1), anx_cc_name(cc2), orientation,
+-				 (v[3] & BIT(5)) ? "host" : "device", !!(v[3] & BIT(3)), !!(v[3] & BIT(2)), v[5], v[6]);
+-			memcpy(prev, v, sizeof(v));
++		/* A diagnostic classification only. Never drive power from it. */
++		candidate = 0;
++		if ((v[5] & 0x18) == 0x18 && (v[7] & 0xfc) &&
++		    !(v[3] & BIT(3)))
++			candidate = 1; /* UFP, VBUS/plug indication, live Rp */
++		else if (!(v[5] & BIT(3)) && v[0] &&
++			 (v[3] & (BIT(5) | BIT(3))) == (BIT(5) | BIT(3)) &&
++			 ((cc1 == 1 && (v[6] & 0x0c) == 0x04) ||
++			  (cc2 == 1 && (v[6] & 0x03) == 0x01)))
++			candidate = 2; /* DFP, source request, live Rd */
++		event = v[2] || (v[8] & BIT(2));
++		/* Ignore idle DRP comparator chatter except at snapshots. */
++		if (memcmp(v, prev, sizeof(prev)) || candidate != prev_candidate ||
++		    !(i % 50) || (acknowledge && event)) {
++			dev_info(dev, "USBC03A sample=%u cdet=%d alert=%d irq=%02x ext=%02x intf=%02x cc=%02x CC1=%s CC2=%s cached-orient=%s analog=%02x rd-ra=%02x rp=%02x candidate=%s data-bit=%s source-request=%u vconn-request=%u\n",
++				 i, v[0], v[1], v[2], v[8], v[3], v[4], anx_cc_name(cc1), anx_cc_name(cc2), orientation,
++				 v[5], v[6], v[7], candidate == 1 ? "sink" : candidate == 2 ? "source" : "none/unknown",
++				 (v[3] & BIT(5)) ? "host" : "device", !!(v[3] & BIT(3)), !!(v[3] & BIT(2)));
++			memcpy(prev, v, sizeof(prev));
++			prev_candidate = candidate;
++		}
++		if (acknowledge && event) {
++			int irq_after, ext_after, alert_after;
++
++			/* LG anx7688_core.c alert worker: MI1 status clears with 0,
++			 * then external soft IRQ source is acknowledged with BIT(2).
++			 * No policy messages are processed by this diagnostic.
++			 */
++			if (v[2] == 0xff) {
++				ret = -EIO;
++				goto out;
++			}
++			ret = i2c_smbus_write_byte_data(c, 0x28, 0);
++			if (ret < 0)
++				goto out;
++			ret = i2c_smbus_write_byte_data(c, 0x4f, BIT(2));
++			if (ret < 0)
++				goto out;
++			irq_after = i2c_smbus_read_byte_data(c, 0x28);
++			ext_after = i2c_smbus_read_byte_data(c, 0x4f);
++			alert_after = gpiod_get_raw_value_cansleep(a->alert);
++			dev_info(dev, "USBC03A ack irq=%02x->%d ext=%02x->%d alert=%d (after reads decimal)\n",
++				 v[2], irq_after, v[8], ext_after, alert_after);
++			if (irq_after < 0 || ext_after < 0 || alert_after < 0) {
++				ret = -EIO;
++				goto out;
++			}
+ 		}
+ 		if (msleep_interruptible(100)) {
+ 			ret = -EINTR;
+@@ -245,14 +294,26 @@
+ 	err = anx_off(a);
+ 	if (err && !ret)
+ 		ret = err;
+-	dev_info(dev, "USBC03 monitor complete ret=%d rails-held=%d/%d\n", ret, a->on10, a->on33);
++	dev_info(dev, "USBC03A monitor complete ret=%d rails-held=%d/%d\n", ret, a->on10, a->on33);
+ 	mutex_unlock(&a->lock);
+ 	return ret ? ret : count;
+ }
++static ssize_t monitor_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	return anx_monitor(dev, buf, count, false);
++}
+ static DEVICE_ATTR_WO(monitor);
+ 
++static ssize_t monitor_ack_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	return anx_monitor(dev, buf, count, true);
++}
++static DEVICE_ATTR_WO(monitor_ack);
++
+ static struct attribute *anx_attrs[] = {
+-	&dev_attr_qualify.attr, &dev_attr_cable_levels.attr, &dev_attr_monitor.attr, NULL,
++	&dev_attr_qualify.attr, &dev_attr_cable_levels.attr, &dev_attr_monitor.attr, &dev_attr_monitor_ack.attr, NULL,
+ };
+ ATTRIBUTE_GROUPS(anx);
+ 
+@@ -294,7 +355,7 @@
+ 	if (IS_ERR(a->alert))
+ 		return dev_err_probe(dev, PTR_ERR(a->alert), "alert GPIO\n");
+ 	i2c_set_clientdata(client, a);
+-	dev_info(dev, "USBC03 diagnostic bound; qualify and monitor manual only\n");
++	dev_info(dev, "USBC03A diagnostic bound; qualify, monitor, monitor_ack manual only\n");
+ 	return 0;
+ }
+ 
+@@ -319,5 +380,5 @@
+ 	.remove = h918_anx_remove,
+ };
+ module_i2c_driver(anx_driver);
+-MODULE_DESCRIPTION("LG H918 ANX7688 USBC03 qualification and CC monitor driver");
++MODULE_DESCRIPTION("LG H918 ANX7688 USBC03A qualification and event monitor driver");
+ MODULE_LICENSE("GPL");

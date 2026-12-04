@@ -1,0 +1,30 @@
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2316,10 +2316,22 @@
+ 		dev_err(&msm_host->pdev->dev, "PANEL03: xfer runtime resume failed: %d\n", ret);
+ 		return ret;
+ 	}
+-	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+-	if (ret) {
+-		dev_err(&msm_host->pdev->dev, "PANEL03: xfer clock rate failed: %d\n", ret);
+-		goto put_pm;
++	/* H918 PANEL04: power_on already owns the configured link clocks.
++	 * Re-running the rate setup here can reprogram the live PLL/RCGs.
++	 * Still acquire the additional link-clock refs for xfer_restore().
++	 */
++	if (of_machine_is_compatible("lg,h918") && msm_host->power_on) {
++		dev_info(&msm_host->pdev->dev,
++			 "PANEL04: retaining active link rates pixel=%lu byte=%lu\n",
++			 clk_get_rate(msm_host->pixel_clk),
++			 clk_get_rate(msm_host->byte_clk));
++	} else {
++		ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
++		if (ret) {
++			dev_err(&msm_host->pdev->dev,
++				"PANEL03: xfer clock rate failed: %d\n", ret);
++			goto put_pm;
++		}
+ 	}
+ 	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+ 	if (ret) {

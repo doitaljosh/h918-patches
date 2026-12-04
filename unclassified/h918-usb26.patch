@@ -1,0 +1,48 @@
+--- a/drivers/phy/qualcomm/phy-qcom-qusb2.c
++++ b/drivers/phy/qualcomm/phy-qcom-qusb2.c
+@@ -461,6 +461,7 @@
+  * @mode: current PHY mode
+  */
+ struct qusb2_phy {
++	bool h918_usb26_ref_held;
+ 	struct phy *phy;
+ 	void __iomem *base;
+ 
+@@ -757,6 +758,12 @@
+ 	return ret;
+ }
+ 
++/* H918-USB26: independent diagnostic reference, not a clock mux override. */
++static void h918_usb26_ref_release(void *data)
++{
++	clk_disable_unprepare(data);
++}
++
+ static int qusb2_phy_init(struct phy *phy)
+ {
+ 	struct qusb2_phy *qphy = phy_get_drvdata(phy);
+@@ -889,6 +896,24 @@
+ 		ret = -EBUSY;
+ 		goto disable_ref_clk;
+ 	}
++	if (of_machine_is_compatible("lg,h918")) {
++		int hold_ret = 0;
++
++		if (!qphy->h918_usb26_ref_held && qphy->ref_clk) {
++			hold_ret = clk_prepare_enable(qphy->ref_clk);
++			if (!hold_ret) {
++				hold_ret = devm_add_action_or_reset(phy->dev.parent,
++						 h918_usb26_ref_release, qphy->ref_clk);
++				if (!hold_ret)
++					qphy->h918_usb26_ref_held = true;
++			}
++		}
++		dev_info(&phy->dev,
++			 "H918-USB26: se=%d ref_held=%d ret=%d pll=%#x powerdown=%#x\n",
++			 qphy->has_se_clk_scheme, qphy->h918_usb26_ref_held,
++			 hold_ret, readb(qphy->base + cfg->regs[QUSB2PHY_PLL_STATUS]),
++			 readl(qphy->base + cfg->regs[QUSB2PHY_PORT_POWERDOWN]));
++	}
+ 	qphy->phy_initialized = true;
+ 
+ 	return 0;
